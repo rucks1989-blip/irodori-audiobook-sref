@@ -1,0 +1,157 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+CONFIG_PATH = ROOT_DIR / "config.json"
+MODELS_DIR = ROOT_DIR / "models"
+HF_CACHE_DIR = MODELS_DIR / "hf_cache"
+GGUF_DIR = MODELS_DIR / "gguf"
+BIN_DIR = ROOT_DIR / "bin"
+TEMP_DIR = ROOT_DIR / "temp"
+TEMP_REFS_DIR = TEMP_DIR / "_refs"
+LIBRARY_DIR = ROOT_DIR / "library"
+LIBRARY_REFS_DIR = LIBRARY_DIR / "_refs"
+FRONTEND_DIR = ROOT_DIR / "frontend"
+
+
+def resolve_app_path(raw: str | Path) -> Path:
+    """Resolve config paths relative to ROOT_DIR while keeping absolute paths intact."""
+    p = Path(str(raw or "").strip()).expanduser()
+    if p.is_absolute():
+        return p.resolve()
+    return (ROOT_DIR / p).resolve()
+
+
+class V5Config(BaseModel):
+    hf_repo: str = "Aratako/Irodori-TTS-v5-Small"
+    codec_repo: str = "Aratako/Semantic-DACVAE-Japanese-32dim"
+    model_device: str = "cuda"
+    model_precision: str = "bf16"
+    codec_device: str = "cuda"
+    codec_precision: str = "fp32"
+
+
+class SrefConfig(BaseModel):
+    speech_bin: str = str(BIN_DIR / "speech.exe")
+    gguf_path: str = str(GGUF_DIR / "Irodori-TTS-884M-sref-v4.1-Q8_0.gguf")
+    hf_repo: str = "p1atdev/Irodori-TTS-v4.1-Small-Sref-GGUF"
+    hf_filename: str = "Irodori-TTS-884M-sref-v4.1-Q8_0.gguf"
+    server_host: str = "127.0.0.1"
+    server_port: int = 18080
+    device: str = "auto"
+    strip_outer_brackets: bool = True
+    auto_clean_ref_wav: bool = True
+    ref_silence_threshold_db: float = -38.0
+    ref_max_internal_silence_sec: float = 0.50
+    ref_target_internal_silence_sec: float = 0.22
+    client_sentence_split: bool = True
+    sentence_pause_sec: float = 0.30
+    strip_trailing_period: bool = False
+    default_duration_scale: float = 1.05
+    keep_tail: bool = False
+    tail_guard_enabled: bool = True
+    tail_guard_max_retries: int = 2
+    tail_guard_last50_db: float = -28.0
+    tail_guard_rel_db: float = 14.0
+
+
+class V5SrefConfig(BaseModel):
+    speech_bin: str = str(BIN_DIR / "speech.exe")
+    gguf_path: str = str(GGUF_DIR / "Irodori-TTS-1.3B-sref-v5-Q8_0.gguf")
+    hf_repo: str = "p1atdev/Irodori-TTS-v5-Small-Sref-GGUF"
+    hf_filename: str = "Irodori-TTS-1.3B-sref-v5-Q8_0.gguf"
+    server_host: str = "127.0.0.1"
+    server_port: int = 18081
+    device: str = "auto"
+    strip_outer_brackets: bool = True
+    auto_clean_ref_wav: bool = True
+    ref_silence_threshold_db: float = -38.0
+    ref_max_internal_silence_sec: float = 0.50
+    ref_target_internal_silence_sec: float = 0.22
+    client_sentence_split: bool = False
+    auto_split_multi_sentence: bool = True
+    sentence_pause_sec: float = 0.30
+    strip_trailing_period: bool = False
+    default_duration_scale: float = 1.05
+    keep_tail: bool = False
+    tail_guard_enabled: bool = True
+    tail_guard_max_retries: int = 2
+    tail_guard_last50_db: float = -28.0
+    tail_guard_rel_db: float = 14.0
+
+
+class AppConfig(BaseModel):
+    host: str = "127.0.0.1"
+    port: int = 8765
+    default_engine: str = "v5-small"
+    auto_unload_on_switch: bool = True
+    vram_conflict_processes: list[str] = Field(
+        default_factory=lambda: ["audio-server.exe", "audio.exe"]
+    )
+    vram_release_wait_sec: float = 0.8
+    recent_projects: list[str] = Field(default_factory=list)
+    v5: V5Config = Field(default_factory=V5Config)
+    sref: SrefConfig = Field(default_factory=SrefConfig)
+    v5_sref: V5SrefConfig = Field(default_factory=V5SrefConfig)
+
+
+def ensure_runtime_dirs() -> None:
+    os.environ["HF_HOME"] = str(HF_CACHE_DIR)
+    os.environ["HUGGINGFACE_HUB_CACHE"] = str(HF_CACHE_DIR / "hub")
+    for d in (MODELS_DIR, HF_CACHE_DIR, GGUF_DIR, BIN_DIR, TEMP_DIR, TEMP_REFS_DIR, LIBRARY_DIR, LIBRARY_REFS_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+    for gender in ("male", "female", "other"):
+        (LIBRARY_DIR / gender).mkdir(parents=True, exist_ok=True)
+
+
+def load_config() -> AppConfig:
+    if not CONFIG_PATH.exists():
+        cfg = AppConfig()
+        save_config(cfg)
+        return cfg
+    raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    return AppConfig.model_validate(raw)
+
+
+def save_config(cfg: AppConfig) -> AppConfig:
+    data = cfg.model_dump(mode="json")
+    tmp_path = CONFIG_PATH.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp_path.replace(CONFIG_PATH)
+    return cfg
+
+
+def update_config(patch: dict[str, Any]) -> AppConfig:
+    current = load_config().model_dump(mode="json")
+    for key, val in patch.items():
+        if key in ("v5", "sref", "v5_sref") and isinstance(val, dict) and isinstance(current.get(key), dict):
+            current[key].update(val)
+        else:
+            current[key] = val
+    updated = AppConfig.model_validate(current)
+    return save_config(updated)
+
+
+def record_recent_project(project_dir: str, limit: int = 10) -> list[str]:
+    normalized = str(Path(project_dir).resolve())
+    cfg = load_config()
+    norm_lower = normalized.lower()
+    items = [normalized]
+    for existing in cfg.recent_projects:
+        s = str(existing).strip()
+        if not s:
+            continue
+        if s.lower() == norm_lower:
+            continue
+        items.append(s)
+        if len(items) >= max(1, int(limit)):
+            break
+    cfg.recent_projects = items[: max(1, int(limit))]
+    save_config(cfg)
+    return list(cfg.recent_projects)

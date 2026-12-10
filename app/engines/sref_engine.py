@@ -1,0 +1,779 @@
+from __future__ import annotations
+
+import atexit
+import hashlib
+import io
+import random
+import socket
+import subprocess
+import threading
+import time
+import uuid
+from collections import deque
+from pathlib import Path
+from typing import Any, Literal
+
+import httpx
+import numpy as np
+import soundfile as sf
+
+from ..config import AppConfig, SrefConfig, V5SrefConfig, resolve_app_path
+from ..process_guard import (
+    assign_child_to_kill_on_exit_job,
+    register_excluded_pid,
+    unregister_excluded_pid,
+)
+from ..sref_preprocess import (
+    clean_ref_wav_bytes,
+    has_scope_tags,
+    inspect_tail_cutoff,
+    join_sentence_wavs,
+    split_japanese_sentences,
+    strip_outer_brackets,
+    strip_trailing_japanese_period,
+)
+from ..temp_store import save_temp_meta, wav_path_for
+from .base import GenerateRequestData, GenerateResultData
+
+
+SREF_MAX_WAV_BYTES = 25 * 1024 * 1024
+SREF_V4_MAX_WAV_SECONDS = 30.0
+SREF_V5_MAX_WAV_SECONDS = 120.0
+
+
+def _find_free_port(host: str, preferred: int) -> int:
+    for port in range(preferred, preferred + 50):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind((host, port))
+                return port
+            except OSError:
+                continue
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((host, 0))
+        return int(s.getsockname()[1])
+
+
+class SrefEngine:
+    """Irodori-TTS v4.1-Sref / v5-Sref via speech.cpp (`speech serve` OpenAI-compatible HTTP API)."""
+
+    def __init__(self, engine_id: Literal["v4.1-sref", "v5-sref"] = "v4.1-sref") -> None:
+        self.engine_id: Literal["v4.1-sref", "v5-sref"] = engine_id
+        self._is_v5 = engine_id == "v5-sref"
+        self._proc: subprocess.Popen[str] | None = None
+        self._port: int | None = None
+        self._host: str = "127.0.0.1"
+        self._log_lines: deque[str] = deque(maxlen=120)
+        self._log_thread: threading.Thread | None = None
+        self._supported_options: set[str] = set()
+        self._registered_voices: set[str] = set()
+        self._ref_clean_cache: dict[tuple[str, int, int, float, float, float], tuple[bytes, str, float]] = {}
+        self._last_error: str | None = None
+        atexit.register(self.unload)
+
+    def _ecfg(self, cfg: AppConfig) -> SrefConfig | V5SrefConfig:
+        return cfg.v5_sref if self._is_v5 else cfg.sref
+
+    def _speech_bin(self, cfg: AppConfig) -> Path:
+        ecfg = self._ecfg(cfg)
+        return resolve_app_path(ecfg.speech_bin or cfg.sref.speech_bin)
+
+    def _gguf_path(self, cfg: AppConfig) -> Path:
+        ecfg = self._ecfg(cfg)
+        return resolve_app_path(ecfg.gguf_path)
+
+    def _max_wav_seconds(self) -> float:
+        return SREF_V5_MAX_WAV_SECONDS if self._is_v5 else SREF_V4_MAX_WAV_SECONDS
+
+    def _display_name(self) -> str:
+        return "v5-Sref" if self._is_v5 else "v4.1-Sref"
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    @property
+    def last_error(self) -> str | None:
+        return self._last_error
+
+    def is_installed(self, cfg: AppConfig) -> tuple[bool, str | None]:
+        speech_bin = self._speech_bin(cfg)
+        gguf_path = self._gguf_path(cfg)
+        if not speech_bin.is_file():
+            return False, f"speech.exe not found at {speech_bin}"
+        if not gguf_path.is_file():
+            return False, f"GGUF model not found at {gguf_path}"
+        return True, None
+
+    def _drain_logs(self, proc: subprocess.Popen[str]) -> None:
+        if proc.stdout is None:
+            return
+        try:
+            for line in proc.stdout:
+                self._log_lines.append(line.rstrip())
+        except Exception:
+            pass
+
+    def _recent_logs(self) -> str:
+        return "\n".join(self._log_lines)[-1500:]
+
+    def ensure_loaded(self, cfg: AppConfig) -> None:
+        if self._proc is not None:
+            if self._proc.poll() is None and self._port is not None:
+                try:
+                    hresp = httpx.get(
+                        f"http://{self._host}:{self._port}/health", timeout=2.0
+                    )
+                    if hresp.status_code == 200:
+                        return
+                except Exception:
+                    pass
+            # Stale, crashed, or unresponsive process: clean up before relaunching
+            self.unload()
+        ok, err = self.is_installed(cfg)
+        if not ok:
+            self._last_error = err
+            raise RuntimeError(err or "speech.cpp or GGUF is not installed")
+
+        ecfg = self._ecfg(cfg)
+        speech_bin = self._speech_bin(cfg)
+        gguf_path = self._gguf_path(cfg)
+        host = ecfg.server_host
+        port = _find_free_port(host, ecfg.server_port)
+
+        cmd = [
+            str(speech_bin),
+            "serve",
+            str(gguf_path),
+            "--host",
+            host,
+            "--port",
+            str(port),
+        ]
+        if ecfg.device and ecfg.device != "auto":
+            cmd.extend(["--device", ecfg.device])
+
+        self._log_lines.clear()
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(speech_bin.parent),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=creationflags,
+        )
+        self._proc = proc
+        self._host = host
+        self._port = port
+        register_excluded_pid(proc.pid)
+        assign_child_to_kill_on_exit_job(proc.pid)
+
+        self._log_thread = threading.Thread(
+            target=self._drain_logs, args=(proc,), daemon=True
+        )
+        self._log_thread.start()
+
+        health_url = f"http://{host}:{port}/health"
+        models_url = f"http://{host}:{port}/v1/models"
+        deadline = time.time() + 120.0
+        ready = False
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                logs = self._recent_logs()
+                self.unload()
+                msg = f"speech serve exited unexpectedly (code={proc.returncode}).\n{logs}"
+                self._last_error = msg
+                raise RuntimeError(msg)
+            try:
+                resp = httpx.get(health_url, timeout=1.5)
+                if resp.status_code == 200:
+                    ready = True
+                    break
+            except Exception:
+                pass
+            time.sleep(0.4)
+
+        if not ready:
+            logs = self._recent_logs()
+            self.unload()
+            msg = f"speech serve timed out waiting for /health.\n{logs}"
+            self._last_error = msg
+            raise RuntimeError(msg)
+
+        # Inspect supported options on /v1/models
+        self._supported_options = set()
+        try:
+            mresp = httpx.get(models_url, timeout=3.0)
+            if mresp.status_code == 200:
+                mdata = mresp.json()
+                for item in mdata.get("data", []):
+                    speech_meta = item.get("speech") or {}
+                    opts = speech_meta.get("options") or []
+                    for opt in opts:
+                        if isinstance(opt, str):
+                            self._supported_options.add(opt)
+                        elif isinstance(opt, dict) and "name" in opt:
+                            self._supported_options.add(opt["name"])
+        except Exception:
+            pass
+
+        self._last_error = None
+
+    def unload(self) -> None:
+        proc = self._proc
+        self._proc = None
+        self._port = None
+        self._registered_voices.clear()
+        if proc is not None:
+            pid = proc.pid
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+            except Exception:
+                pass
+            finally:
+                unregister_excluded_pid(pid)
+            time.sleep(0.5)
+
+    def _validate_wav_for_sref(self, wav_path: str) -> tuple[bytes, float]:
+        path = Path(wav_path)
+        if not path.is_file():
+            raise FileNotFoundError("参照WAVファイルが見つかりません。")
+        size_bytes = path.stat().st_size
+        if size_bytes > SREF_MAX_WAV_BYTES:
+            mb = size_bytes / (1024 * 1024)
+            raise ValueError(
+                f"WAVファイルサイズ（{mb:.1f}MB）が speech.cpp の上限（25MB）を超えています。"
+                "v5-Small モードに切り替えるか、25MB以内のWAVを使用してください。"
+            )
+        info = sf.info(str(path))
+        duration_sec = float(info.frames) / float(info.samplerate) if info.samplerate > 0 else 0.0
+        if duration_sec <= 0:
+            raise ValueError("WAVファイルに有効な音声データが含まれていません。")
+        max_sec = self._max_wav_seconds()
+        if duration_sec > max_sec:
+            raise ValueError(
+                f"WAVの長さ（{duration_sec:.1f}秒）が {self._display_name()} の上限（{int(max_sec)}秒）を超えています。"
+                f"v5-Small モードに切り替えるか、{int(max_sec)}秒以内のWAVを使用してください。"
+            )
+        return path.read_bytes(), duration_sec
+
+    def _prepare_wav_for_sref(
+        self, cfg: AppConfig, wav_path: str, sha256_hint: str | None
+    ) -> tuple[bytes | None, str]:
+        path = Path(wav_path)
+        if not path.is_file():
+            raise FileNotFoundError("参照WAVファイルが見つかりません。")
+
+        ecfg = self._ecfg(cfg)
+        max_sec = self._max_wav_seconds()
+        if ecfg.auto_clean_ref_wav:
+            st = path.stat()
+            cache_key = (
+                str(path.resolve()),
+                int(st.st_mtime_ns),
+                int(st.st_size),
+                float(ecfg.ref_silence_threshold_db),
+                float(ecfg.ref_max_internal_silence_sec),
+                float(ecfg.ref_target_internal_silence_sec),
+            )
+            cached = self._ref_clean_cache.get(cache_key)
+            if cached is None:
+                cleaned_bytes, stats = clean_ref_wav_bytes(
+                    path,
+                    threshold_db=ecfg.ref_silence_threshold_db,
+                    max_internal_silence_sec=ecfg.ref_max_internal_silence_sec,
+                    target_internal_silence_sec=ecfg.ref_target_internal_silence_sec,
+                )
+                cleaned_dur = float(stats.get("cleaned_duration_sec") or 0.0)
+                if len(cleaned_bytes) > SREF_MAX_WAV_BYTES:
+                    mb = len(cleaned_bytes) / (1024 * 1024)
+                    raise ValueError(
+                        f"WAVファイルサイズ（{mb:.1f}MB）が speech.cpp の上限（25MB）を超えています。"
+                        "v5-Small モードに切り替えるか、25MB以内のWAVを使用してください。"
+                    )
+                if cleaned_dur <= 0:
+                    raise ValueError("WAVファイルに有効な音声データが含まれていません。")
+                if cleaned_dur > max_sec:
+                    raise ValueError(
+                        f"WAVの長さ（{cleaned_dur:.1f}秒）が {self._display_name()} の上限（{int(max_sec)}秒）を超えています。"
+                        f"v5-Small モードに切り替えるか、{int(max_sec)}秒以内のWAVを使用してください。"
+                    )
+                digest = str(stats["sha256"])
+                if len(self._ref_clean_cache) >= 64:
+                    self._ref_clean_cache.clear()
+                self._ref_clean_cache[cache_key] = (cleaned_bytes, digest, cleaned_dur)
+            else:
+                cleaned_bytes, digest, _ = cached
+
+            voice_name = f"ref_{digest[:16]}"
+            if voice_name in self._registered_voices:
+                return None, digest
+            return cleaned_bytes, digest
+
+        if sha256_hint:
+            candidate_voice = f"ref_{sha256_hint[:16]}"
+            if candidate_voice in self._registered_voices:
+                return None, sha256_hint
+        raw_bytes, _ = self._validate_wav_for_sref(wav_path)
+        digest = sha256_hint or hashlib.sha256(raw_bytes).hexdigest()
+        return raw_bytes, digest
+
+    def _ensure_wav_voice_registered(
+        self, wav_path: str, wav_bytes: bytes, sha256_hint: str | None
+    ) -> str:
+        assert self._port is not None
+        digest = sha256_hint or hashlib.sha256(wav_bytes).hexdigest()
+        voice_name = f"ref_{digest[:16]}"
+        if voice_name in self._registered_voices:
+            return voice_name
+
+        url = f"http://{self._host}:{self._port}/speech/voices"
+        resp = httpx.post(
+            url,
+            data={"task": "synthesis", "name": voice_name},
+            files={"file": (Path(wav_path).name, wav_bytes, "audio/wav")},
+            timeout=60.0,
+        )
+        if resp.status_code != 200:
+            detail = resp.text
+            try:
+                err_json = resp.json()
+                detail = err_json.get("error", {}).get("message") or detail
+            except Exception:
+                pass
+            if "already a voice" in detail.lower():
+                self._registered_voices.add(voice_name)
+                return voice_name
+            if resp.status_code < 500:
+                raise ValueError(f"speech.cpp へのリファレンスWAV登録に失敗しました: {detail}")
+            raise RuntimeError(f"speech.cpp error ({resp.status_code}): {detail}")
+
+        self._registered_voices.add(voice_name)
+        return voice_name
+
+    @staticmethod
+    def _draw_distinct_seed(exclude: set[int]) -> int:
+        rng = random.SystemRandom()
+        for _ in range(32):
+            candidate = rng.randint(1, (1 << 53) - 1)
+            if candidate not in exclude:
+                return candidate
+        return rng.randint(1, (1 << 53) - 1)
+
+    def _run_pieces_once(
+        self,
+        cfg: AppConfig,
+        req: GenerateRequestData,
+        *,
+        pieces: list[str],
+        duration_scale: float,
+        seed: int | None,
+        keep_tail: bool,
+        base_payload: dict[str, Any],
+        ref_wav_bytes: bytes | None,
+        ref_effective_sha: str | None,
+        attempt_idx: int,
+        strategy: str,
+    ) -> dict[str, Any]:
+        assert self._port is not None
+        ecfg = self._ecfg(cfg)
+        piece_wavs: list[bytes] = []
+        effective_seed: int | None = int(seed) if seed is not None else None
+
+        for piece_idx, piece_text in enumerate(pieces):
+            piece_payload = dict(base_payload)
+            piece_payload["input"] = piece_text
+            if not self._supported_options or "duration_scale" in self._supported_options:
+                piece_payload["duration_scale"] = float(duration_scale)
+            if keep_tail and (not self._supported_options or "keep_tail" in self._supported_options):
+                piece_payload["keep_tail"] = True
+            if effective_seed is not None and (
+                not self._supported_options or "seed" in self._supported_options
+            ):
+                piece_payload["seed"] = int(effective_seed)
+
+            resp: httpx.Response | None = None
+            for attempt in range(2):
+                if attempt > 0:
+                    self.unload()
+                    self.ensure_loaded(cfg)
+                if req.ref_kind == "wav":
+                    assert req.ref_path is not None and ref_effective_sha is not None
+                    voice_name = f"ref_{ref_effective_sha[:16]}"
+                    if voice_name in self._registered_voices:
+                        piece_payload["voice"] = voice_name
+                    else:
+                        if ref_wav_bytes is None:
+                            ref_wav_bytes, ref_effective_sha = self._prepare_wav_for_sref(
+                                cfg, req.ref_path, req.ref_sha256
+                            )
+                        assert ref_wav_bytes is not None
+                        piece_payload["voice"] = self._ensure_wav_voice_registered(
+                            req.ref_path, ref_wav_bytes, ref_effective_sha
+                        )
+                url = f"http://{self._host}:{self._port}/v1/audio/speech"
+                try:
+                    resp = httpx.post(url, json=piece_payload, timeout=300.0)
+                    if resp.status_code >= 500 and attempt == 0:
+                        continue
+                    break
+                except httpx.RequestError as exc:
+                    if attempt == 0:
+                        continue
+                    logs = self._recent_logs()
+                    self.unload()
+                    msg = f"speech.cpp connection error: {exc}"
+                    if logs:
+                        msg += f"\n{logs}"
+                    self._last_error = msg
+                    raise RuntimeError(msg) from exc
+
+            assert resp is not None
+            if resp.status_code != 200:
+                detail = resp.text
+                try:
+                    err_json = resp.json()
+                    detail = err_json.get("error", {}).get("message") or detail
+                except Exception:
+                    pass
+                if resp.status_code >= 500 or (self._proc is not None and self._proc.poll() is not None):
+                    logs = self._recent_logs()
+                    self.unload()
+                    if logs:
+                        detail = f"{detail}\n{logs}"
+                self._last_error = f"speech.cpp error ({resp.status_code}): {detail}"
+                if 400 <= resp.status_code < 500:
+                    raise ValueError(self._last_error)
+                raise RuntimeError(self._last_error)
+
+            chunk_bytes = resp.content
+            if len(chunk_bytes) < 44 or chunk_bytes[:4] != b"RIFF" or chunk_bytes[8:12] != b"WAVE":
+                raise RuntimeError("speech.cpp returned invalid WAV data.")
+            piece_wavs.append(chunk_bytes)
+
+            if piece_idx == 0 and effective_seed is None:
+                resp_seed = resp.headers.get("X-Speech-Seed")
+                if resp_seed:
+                    try:
+                        effective_seed = int(resp_seed)
+                    except ValueError:
+                        pass
+
+        if len(piece_wavs) > 1:
+            wav_bytes = join_sentence_wavs(
+                piece_wavs,
+                pause_sec=ecfg.sentence_pause_sec,
+            )
+        else:
+            wav_bytes = piece_wavs[0]
+
+        data, sr = sf.read(io.BytesIO(wav_bytes), dtype="float32")
+        if data.size == 0:
+            raise RuntimeError("speech.cpp returned empty audio.")
+        rms = float(np.sqrt(np.mean(np.square(data))))
+        if rms <= 1e-6:
+            raise RuntimeError("speech.cpp returned silent audio.")
+
+        tail_info = inspect_tail_cutoff(
+            data,
+            int(sr),
+            last50_thresh_db=float(getattr(ecfg, "tail_guard_last50_db", -28.0)),
+            rel_thresh_db=float(getattr(ecfg, "tail_guard_rel_db", 14.0)),
+        )
+        return {
+            "wav_bytes": wav_bytes,
+            "data": data,
+            "sr": int(sr),
+            "seed": effective_seed,
+            "duration_scale": float(duration_scale),
+            "sentence_count": len(piece_wavs),
+            "tail_info": tail_info,
+            "attempt_idx": attempt_idx,
+            "strategy": strategy,
+            "ref_wav_bytes": ref_wav_bytes,
+            "ref_effective_sha": ref_effective_sha,
+        }
+
+    def generate(self, cfg: AppConfig, req: GenerateRequestData) -> GenerateResultData:
+        text = (req.text or "").strip()
+        if not text:
+            raise ValueError("テストセリフを入力してください。")
+
+        if req.ref_kind == "speaker_embed":
+            raise ValueError(
+                f"{self._display_name()} (speech.cpp) モードでは .speaker.safetensors 読み込みに非対応です。"
+                "v5-Small (PyTorch) モードに切り替えて使用してください。"
+            )
+
+        ref_wav_bytes: bytes | None = None
+        ref_effective_sha: str | None = None
+        sref: str | None = None
+        if req.ref_kind == "wav":
+            if not req.ref_path:
+                raise FileNotFoundError("参照WAVファイルが見つかりません。")
+            ref_wav_bytes, ref_effective_sha = self._prepare_wav_for_sref(
+                cfg, req.ref_path, req.ref_sha256
+            )
+        else:
+            sref = (req.sref or "").strip()
+            if not sref:
+                raise ValueError("sref シードまたはブレンドを指定してください（例: sref:12345）。")
+            if not sref.startswith("sref:"):
+                sref = f"sref:{sref}"
+
+        self.ensure_loaded(cfg)
+        assert self._port is not None
+
+        ecfg = self._ecfg(cfg)
+        proc_text = strip_outer_brackets(text) if ecfg.strip_outer_brackets else text
+        if not proc_text:
+            proc_text = text
+
+        split_candidates = split_japanese_sentences(proc_text) or [proc_text]
+        scope_tagged = has_scope_tags(proc_text)
+        auto_split_multi = bool(
+            self._is_v5
+            and getattr(ecfg, "auto_split_multi_sentence", True)
+            and not ecfg.client_sentence_split
+            and len(split_candidates) >= 2
+            and not scope_tagged
+        )
+        use_split = bool(ecfg.client_sentence_split or auto_split_multi)
+        initial_pieces = list(split_candidates) if use_split else [proc_text]
+        split_candidates_proc = list(split_candidates)
+
+        if ecfg.strip_trailing_period:
+            initial_pieces = [strip_trailing_japanese_period(s) for s in initial_pieces]
+            split_candidates_proc = [strip_trailing_japanese_period(s) for s in split_candidates_proc]
+
+        instructions = (req.style_caption or "").strip() or None
+        p = req.params or {}
+
+        base_payload: dict[str, Any] = {
+            "input": initial_pieces[0],
+            "voice": sref or "",
+            "response_format": "wav",
+        }
+        if instructions:
+            base_payload["instructions"] = instructions
+
+        optional_map = {
+            "seed": ("seed", int),
+            "num_steps": ("steps", int),
+            "steps": ("steps", int),
+            "duration_scale": ("duration_scale", float),
+            "cfg_scale_text": ("cfg_scale_text", float),
+            "cfg_scale_speaker": ("cfg_scale_speaker", float),
+        }
+        if self._is_v5:
+            optional_map["cfg_scale_tag"] = ("cfg_scale_tag", float)
+        if instructions:
+            optional_map["cfg_scale_style"] = ("cfg_scale_instructions", float)
+            optional_map["cfg_scale_instructions"] = ("cfg_scale_instructions", float)
+
+        used_params: dict[str, Any] = {}
+        for src_key, (dst_key, caster) in optional_map.items():
+            val = p.get(src_key)
+            if val is None or str(val).strip() == "":
+                continue
+            casted = caster(val)
+            if dst_key == "seed" and casted < 0:
+                raise ValueError("seed は 0 以上の整数を指定してください。")
+            if dst_key == "steps" and casted < 1:
+                raise ValueError("steps は 1 以上の整数を指定してください。")
+            if dst_key == "duration_scale" and casted <= 0:
+                raise ValueError("duration_scale は 0 より大きい値を指定してください。")
+            # Only forward if supported or if /v1/models didn't enumerate options
+            if not self._supported_options or dst_key in self._supported_options:
+                base_payload[dst_key] = casted
+            used_params[dst_key] = casted
+
+        if "duration_scale" not in used_params:
+            default_dur = round(
+                max(0.5, min(2.0, float(getattr(ecfg, "default_duration_scale", 1.05)))),
+                3,
+            )
+            used_params["duration_scale"] = default_dur
+
+        keep_tail = (
+            bool(p["keep_tail"])
+            if "keep_tail" in p and p["keep_tail"] is not None
+            else bool(getattr(ecfg, "keep_tail", False))
+        )
+        guard_enabled = (
+            bool(p["tail_guard_enabled"])
+            if "tail_guard_enabled" in p and p["tail_guard_enabled"] is not None
+            else bool(getattr(ecfg, "tail_guard_enabled", True))
+        )
+        max_retries = (
+            max(0, min(2, int(getattr(ecfg, "tail_guard_max_retries", 2))))
+            if guard_enabled
+            else 0
+        )
+
+        init_dur = float(used_params["duration_scale"])
+        init_seed: int | None = int(used_params["seed"]) if "seed" in used_params else None
+
+        t0 = time.perf_counter()
+        attempt0 = self._run_pieces_once(
+            cfg,
+            req,
+            pieces=initial_pieces,
+            duration_scale=init_dur,
+            seed=init_seed,
+            keep_tail=keep_tail,
+            base_payload=base_payload,
+            ref_wav_bytes=ref_wav_bytes,
+            ref_effective_sha=ref_effective_sha,
+            attempt_idx=0,
+            strategy="initial",
+        )
+        ref_wav_bytes = attempt0["ref_wav_bytes"]
+        ref_effective_sha = attempt0["ref_effective_sha"]
+
+        best = attempt0
+        used_seeds: set[int] = set()
+        if attempt0["seed"] is not None:
+            used_seeds.add(int(attempt0["seed"]))
+        retries_done = 0
+        retry_strategies: list[str] = []
+
+        if best["tail_info"]["is_tail_cut"] and max_retries >= 1:
+            r1_seed = self._draw_distinct_seed(used_seeds)
+            used_seeds.add(r1_seed)
+            if init_dur < 1.05:
+                r1_dur = 1.05
+            elif init_dur <= 1.07:
+                r1_dur = round(min(1.07, init_dur + 0.02), 3)
+            else:
+                r1_dur = init_dur
+            a1 = self._run_pieces_once(
+                cfg,
+                req,
+                pieces=initial_pieces,
+                duration_scale=r1_dur,
+                seed=r1_seed,
+                keep_tail=keep_tail,
+                base_payload=base_payload,
+                ref_wav_bytes=ref_wav_bytes,
+                ref_effective_sha=ref_effective_sha,
+                attempt_idx=1,
+                strategy="new_seed",
+            )
+            retries_done += 1
+            retry_strategies.append("new_seed")
+            if a1["seed"] is not None:
+                used_seeds.add(int(a1["seed"]))
+            if a1["tail_info"]["last_50ms_db"] < best["tail_info"]["last_50ms_db"]:
+                best = a1
+
+        if best["tail_info"]["is_tail_cut"] and max_retries >= 2:
+            r2_seed = self._draw_distinct_seed(used_seeds)
+            used_seeds.add(r2_seed)
+            can_split_fallback = (
+                not use_split
+                and len(split_candidates_proc) >= 2
+                and not scope_tagged
+            )
+            r2_pieces = split_candidates_proc if can_split_fallback else initial_pieces
+            r2_strategy = "split_fallback" if can_split_fallback else "new_seed_2"
+            r2_dur = max(1.05, min(1.07, init_dur)) if init_dur <= 1.07 else init_dur
+            a2 = self._run_pieces_once(
+                cfg,
+                req,
+                pieces=r2_pieces,
+                duration_scale=r2_dur,
+                seed=r2_seed,
+                keep_tail=keep_tail,
+                base_payload=base_payload,
+                ref_wav_bytes=ref_wav_bytes,
+                ref_effective_sha=ref_effective_sha,
+                attempt_idx=2,
+                strategy=r2_strategy,
+            )
+            retries_done += 1
+            retry_strategies.append(r2_strategy)
+            if a2["tail_info"]["last_50ms_db"] < best["tail_info"]["last_50ms_db"]:
+                best = a2
+
+        elapsed = time.perf_counter() - t0
+        wav_bytes = best["wav_bytes"]
+        data = best["data"]
+        sr = int(best["sr"])
+
+        if best["seed"] is not None:
+            used_params["seed"] = int(best["seed"])
+        used_params["duration_scale"] = best["duration_scale"]
+        used_params["keep_tail"] = keep_tail
+        used_params["strip_outer_brackets"] = bool(ecfg.strip_outer_brackets)
+        used_params["auto_clean_ref_wav"] = bool(ecfg.auto_clean_ref_wav)
+        used_params["sentence_count"] = best["sentence_count"]
+        used_params["auto_split_applied"] = bool(auto_split_multi)
+        if best["sentence_count"] > 1:
+            used_params["sentence_pause_sec"] = float(ecfg.sentence_pause_sec)
+        used_params["tail_guard_enabled"] = guard_enabled
+        used_params["tail_last_50ms_db"] = best["tail_info"]["last_50ms_db"]
+        used_params["tail_utterance_median_db"] = best["tail_info"]["utterance_median_db"]
+        used_params["tail_trailing_silence_sec"] = best["tail_info"]["trailing_silence_sec"]
+        used_params["tail_retry_count"] = retries_done
+        used_params["tail_retry_strategies"] = retry_strategies
+        used_params["tail_retry_adopted_attempt"] = best["attempt_idx"]
+        used_params["tail_cut_suspect"] = bool(best["tail_info"]["is_tail_cut"])
+
+        gen_id = uuid.uuid4().hex[:14]
+        target_path = Path(req.output_path) if req.output_path else None
+        if target_path is not None:
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_wav = target_path.with_name(
+                f".{target_path.stem}.{uuid.uuid4().hex[:8]}.tmp.wav"
+            )
+            tmp_wav.write_bytes(wav_bytes)
+            tmp_wav.replace(target_path)
+            out_wav = target_path
+        else:
+            out_wav = wav_path_for(gen_id)
+            out_wav.write_bytes(wav_bytes)
+        duration_sec = float(len(data)) / float(sr) if sr > 0 else 0.0
+
+        model_name = self._gguf_path(cfg).name
+        if target_path is None:
+            save_temp_meta(
+                gen_id,
+                {
+                    "engine": self.engine_id,
+                    "model_id": model_name,
+                    "text": text,
+                    "voice_caption": None,
+                    "style_caption": instructions,
+                    "sref": sref,
+                    "ref_kind": req.ref_kind,
+                    "ref_filename": req.ref_filename,
+                    "ref_source": req.ref_source,
+                    "ref_library_id": req.ref_library_id,
+                    "ref_sha256": req.ref_sha256,
+                    "ref_temp_path": req.ref_path,
+                    "params": used_params,
+                    "sample_rate": int(sr),
+                    "duration_sec": round(duration_sec, 3),
+                    "elapsed_sec": round(elapsed, 3),
+                },
+            )
+        return GenerateResultData(
+            generation_id=gen_id,
+            engine=self.engine_id,
+            model_id=model_name,
+            wav_path=str(out_wav),
+            sample_rate=int(sr),
+            duration_sec=round(duration_sec, 3),
+            elapsed_sec=round(elapsed, 3),
+            used_params=used_params,
+        )

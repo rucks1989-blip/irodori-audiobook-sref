@@ -1,0 +1,32 @@
+# Python virtual environment & caches
+.venv/
+__pycache__/
+*.py[cod]
+*.pyd
+
+# Heavy models, binaries, vendored repos
+models/
+bin/
+vendor/
+
+# Runtime / user data & local config
+config.json
+temp/
+library/
+koe_seed_output/
+koe_seed_cast.json
+.koe_seed_cast.json.tmp
+
+# Archives & backups
+*.zip
+*.bak
+
+# Environment, logs, temporary atomic writes
+.env
+*.log
+*.tmp
+*.json.tmp
+
+# OS artifacts
+Thumbs.db
+.DS_Store

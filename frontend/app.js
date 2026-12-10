@@ -1,0 +1,1473 @@
+/* koe-seed frontend application */
+(function () {
+  "use strict";
+
+  const SREF_V4_MAX_WAV_SECONDS = 30.0;
+  const SREF_V5_MAX_WAV_SECONDS = 120.0;
+  const SREF_MAX_WAV_BYTES = 25 * 1024 * 1024;
+
+  function isSrefEngine(engine) {
+    return engine === "v4.1-sref" || engine === "v5-sref";
+  }
+
+  function supportsV5Tags(engine) {
+    return engine === "v5-small" || engine === "v5-sref";
+  }
+
+  function engineBadgeLabel(engine) {
+    if (engine === "v5-small") return "v5-Small (PyTorch BF16)";
+    if (engine === "v5-sref") return "v5-Sref (speech.cpp)";
+    return "v4.1-Sref (speech.cpp)";
+  }
+
+  const state = {
+    genderTab: "male", // "male" | "female" | "all" | "favorite"
+    lastSpeechGender: "male", // "male" | "female"
+    engine: "v5-small", // "v5-small" | "v4.1-sref" | "v5-sref"
+    voiceInputMode: "standard", // "standard" | "ref_file"
+    refFile: null,
+    isGenerating: false,
+    srefMode: "single", // "single" | "blend" | "gacha"
+    config: null,
+    monitoredProcessesDraft: [],
+    currentGen: null,
+    gachaAbort: null,
+    blendRows: [
+      { seed: 256, weight: 0.5 },
+      { seed: 4096, weight: 0.5 },
+    ],
+    libraryItems: [],
+    allLibraryItems: [],
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  // ---------- Helpers ----------
+  async function apiJson(url, options = {}) {
+    const resp = await fetch(url, {
+      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      ...options,
+    });
+    const text = await resp.text();
+    let data = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = { detail: text };
+    }
+    if (!resp.ok) {
+      const msg = data.detail || data.message || `HTTP ${resp.status}`;
+      throw new Error(msg);
+    }
+    return data;
+  }
+
+  function showError(msg) {
+    const el = $("engineErrorBanner");
+    if (!msg) {
+      el.classList.add("hidden");
+      el.textContent = "";
+    } else {
+      el.textContent = msg;
+      el.classList.remove("hidden");
+    }
+  }
+
+  function escapeHtml(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function randomIntSeed() {
+    return Math.floor(Math.random() * 1000000) + 1;
+  }
+
+  // ---------- Gender & Engine Tabs ----------
+  function syncGenderUi() {
+    document.querySelectorAll("#genderTabs .tab-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.gender === state.genderTab);
+    });
+    if (state.genderTab === "male" || state.genderTab === "female") {
+      state.lastSpeechGender = state.genderTab;
+    }
+    if (state.voiceInputMode !== "ref_file") {
+      $("voiceTargetLabel").textContent =
+        state.lastSpeechGender === "male" ? "土台: 男性" : "土台: 女性";
+    }
+    if (state.genderTab === "male" || state.genderTab === "female") {
+      $("saveGender").value = state.genderTab;
+    }
+  }
+
+  function getRefCompatibilityIssue() {
+    if (!isSrefEngine(state.engine) || state.voiceInputMode !== "ref_file" || !state.refFile) {
+      return null;
+    }
+    const engLabel = state.engine === "v5-sref" ? "v5-Sref" : "v4.1-Sref";
+    if (state.refFile.kind === "speaker_embed") {
+      return {
+        blocked: true,
+        message:
+          `${engLabel} (speech.cpp) モードは .speaker.safetensors 読み込みに非対応です（v5-Small モード専用）。`,
+      };
+    }
+    if (state.refFile.kind === "wav") {
+      const dur = state.refFile.duration_sec;
+      const sizeBytes = state.refFile.size_bytes;
+      const maxSec = state.engine === "v5-sref" ? SREF_V5_MAX_WAV_SECONDS : SREF_V4_MAX_WAV_SECONDS;
+      const reasons = [];
+      if (typeof dur === "number" && dur > maxSec) {
+        reasons.push(`長さ ${dur.toFixed(1)}秒（上限 ${maxSec.toFixed(1)}秒）`);
+      }
+      if (typeof sizeBytes === "number" && sizeBytes > SREF_MAX_WAV_BYTES) {
+        const mb = (sizeBytes / (1024 * 1024)).toFixed(1);
+        reasons.push(`容量 ${mb}MB（上限 25MB）`);
+      }
+      if (reasons.length > 0) {
+        return {
+          blocked: true,
+          message: `このWAVは speech.cpp (${engLabel}) の上限を超えています（${reasons.join(" / ")}）。${Math.round(maxSec)}秒・25MB以内のWAVを使用するか、v5-Small モードへ切り替えてください。`,
+        };
+      }
+      if (state.engine === "v5-sref" && typeof dur === "number" && dur > SREF_V4_MAX_WAV_SECONDS) {
+        return {
+          blocked: false,
+          message: `このWAVは ${dur.toFixed(1)}秒（30秒超）です。v5-Sref では上限（120秒・25MB）内のためそのまま生成できます（推奨は5〜30秒前後）。`,
+        };
+      }
+    }
+    return null;
+  }
+
+  function renderRefFileCard() {
+    const ref = state.refFile;
+    const loadedCard = $("refLoadedCard");
+    const audioWrap = $("refAudioPreviewWrap");
+    const audioEl = $("refAudioPreview");
+    const silenceWarnEl = $("refSilenceWarning");
+
+    if (!ref) {
+      loadedCard.classList.add("hidden");
+      audioWrap.classList.add("hidden");
+      audioEl.removeAttribute("src");
+      if (silenceWarnEl) {
+        silenceWarnEl.classList.add("hidden");
+        silenceWarnEl.textContent = "";
+      }
+      return;
+    }
+
+    loadedCard.classList.remove("hidden");
+    $("refKindBadge").textContent = ref.kind === "wav" ? "WAV" : "Speaker Embed";
+    $("refSourceBadge").textContent = ref.source === "library" ? "声ライブラリ" : "アップロード";
+    $("refFileName").textContent = ref.filename || "-";
+
+    if (ref.kind === "wav") {
+      const mb = typeof ref.size_bytes === "number" ? (ref.size_bytes / (1024 * 1024)).toFixed(2) : "?";
+      $("refFileMeta").textContent =
+        `${ref.duration_sec}s / ${ref.sample_rate}Hz / ${ref.channels}ch / ${mb}MB`;
+      if (silenceWarnEl) {
+        if (ref.silence_warning) {
+          silenceWarnEl.textContent = `⚠ ${ref.silence_warning}`;
+          silenceWarnEl.classList.remove("hidden");
+        } else {
+          silenceWarnEl.classList.add("hidden");
+          silenceWarnEl.textContent = "";
+        }
+      }
+      if (ref.audio_url) {
+        audioWrap.classList.remove("hidden");
+        audioEl.src = `${ref.audio_url}?t=${Date.now()}`;
+        audioEl.load();
+      } else {
+        audioWrap.classList.add("hidden");
+      }
+    } else {
+      $("refFileMeta").textContent =
+        `tokens=${ref.num_tokens} / dim=${ref.speaker_dim} / dtype=${ref.dtype || "-"}`;
+      if (silenceWarnEl) {
+        silenceWarnEl.classList.add("hidden");
+        silenceWarnEl.textContent = "";
+      }
+      audioWrap.classList.add("hidden");
+      audioEl.removeAttribute("src");
+    }
+  }
+
+  function syncVoiceModeUi() {
+    const isV5 = state.engine === "v5-small";
+    const isV5Sref = state.engine === "v5-sref";
+    const hasV5Tags = supportsV5Tags(state.engine);
+    const isRef = state.voiceInputMode === "ref_file";
+
+    document.querySelectorAll("#voiceInputModeTabs .subtab").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.voiceMode === state.voiceInputMode);
+    });
+    $("tabVoiceStandard").textContent = isV5
+      ? "Voice Caption 指定"
+      : "Sref 指定（シード / ブレンド / ガチャ）";
+
+    $("v5VoicePanel").classList.toggle("hidden", !isV5 || isRef);
+    $("srefVoicePanel").classList.toggle("hidden", isV5 || isRef);
+    $("refFileVoicePanel").classList.toggle("hidden", !isRef);
+
+    if (isRef) {
+      $("voiceTargetLabel").textContent = "参照ファイル固定";
+    } else {
+      $("voiceTargetLabel").textContent =
+        state.lastSpeechGender === "male" ? "土台: 男性" : "土台: 女性";
+    }
+
+    $("voiceHint").textContent = isRef
+      ? "参照用の .wav または .speaker.safetensors で声質を固定し、下の Style やセリフを変えて生成できます。"
+      : isV5
+      ? "性別タブと属性チップから Voice Caption の下書きを自動合成できます（直接編集も可能）。"
+      : isV5Sref
+      ? "v5-Sref のシード値（sref:9001）やブレンド、連続ガチャで声質を指定します（v5タグ・Style併用可）。"
+      : "シード値（sref:12345）やブレンド、連続ガチャで声質を指定します。";
+
+    $("refEngineNotice").textContent = isV5
+      ? "v5-Small モード: .wav（ボイスクローン）と .speaker.safetensors（Speaker Inversion）の両方に対応しています。"
+      : isV5Sref
+      ? "v5-Sref (speech.cpp) モード: .wav（120秒以内・25MB以内、推奨5〜30秒）に対応しています。.speaker.safetensors は v5-Small モード専用です。"
+      : "v4.1-Sref (speech.cpp) モード: .wav（30秒以内・25MB以内）のみ対応しています。.speaker.safetensors は v5-Small モード専用です。";
+
+    document.querySelectorAll(".v5-only-param").forEach((el) => {
+      el.classList.toggle("hidden", !isV5);
+    });
+    document.querySelectorAll(".v5-tag-param").forEach((el) => {
+      el.classList.toggle("hidden", !hasV5Tags);
+    });
+    document.querySelectorAll(".v5-caption-only-param").forEach((el) => {
+      el.classList.toggle("hidden", !isV5 || isRef);
+    });
+    document.querySelectorAll(".ref-or-sref-param").forEach((el) => {
+      el.classList.toggle("hidden", isV5 && !isRef);
+    });
+
+    const compat = getRefCompatibilityIssue();
+    if (compat) {
+      $("refCompatWarningText").textContent = compat.message;
+      $("refCompatWarning").classList.remove("hidden");
+      $("btnSwitchToV5FromRef").classList.toggle("hidden", !compat.blocked);
+    } else {
+      $("refCompatWarning").classList.add("hidden");
+      $("refCompatWarningText").textContent = "";
+    }
+
+    renderRefFileCard();
+    $("btnGenerate").disabled = state.isGenerating || Boolean(compat && compat.blocked);
+  }
+
+  function syncEngineUi() {
+    const isV5 = state.engine === "v5-small";
+    const hasV5Tags = supportsV5Tags(state.engine);
+    document.querySelectorAll("#engineSwitch .engine-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.engine === state.engine);
+    });
+    $("activeEngineBadge").textContent = engineBadgeLabel(state.engine);
+    $("v5InlineTagRow").classList.toggle("hidden", !hasV5Tags);
+    $("styleHeading").textContent = isV5
+      ? "2. Style（演技枠・Style Caption）"
+      : "2. Style（演技枠・--instructions）";
+    syncVoiceModeUi();
+  }
+
+  async function clearReferenceFile(skipServerDelete = false) {
+    const prevId = state.refFile?.ref_id;
+    state.refFile = null;
+    renderRefFileCard();
+    syncVoiceModeUi();
+    if (!skipServerDelete && prevId) {
+      try {
+        await apiJson(`/api/references/${encodeURIComponent(prevId)}`, { method: "DELETE" });
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+  }
+
+  async function setLoadedReference(refData) {
+    const prevId = state.refFile?.ref_id;
+    state.refFile = refData;
+    state.voiceInputMode = "ref_file";
+    syncVoiceModeUi();
+    if (prevId && prevId !== refData?.ref_id) {
+      try {
+        await apiJson(`/api/references/${encodeURIComponent(prevId)}`, { method: "DELETE" });
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+  }
+
+  async function uploadReferenceFile(file) {
+    if (!file) return;
+    showError(null);
+    const lower = (file.name || "").toLowerCase();
+    if (!lower.endsWith(".wav") && !lower.endsWith(".speaker.safetensors")) {
+      showError("対応している参照ファイル形式は .wav または .speaker.safetensors のみです。");
+      return;
+    }
+
+    try {
+      const resp = await fetch(
+        `/api/references/upload?filename=${encodeURIComponent(file.name)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: file,
+        }
+      );
+      const text = await resp.text();
+      let data = {};
+      try {
+        data = text ? JSON.parse(text) : {};
+      } catch {
+        data = { detail: text };
+      }
+      if (!resp.ok) {
+        throw new Error(data.detail || data.message || `HTTP ${resp.status}`);
+      }
+      await setLoadedReference(data);
+    } catch (err) {
+      showError(`参照ファイル読み込みエラー: ${err.message}`);
+    }
+  }
+
+  async function setReferenceFromLibrary(itemId) {
+    showError(null);
+    try {
+      const data = await apiJson(`/api/references/from-library/${encodeURIComponent(itemId)}`, {
+        method: "POST",
+      });
+      await setLoadedReference(data);
+      $("refFileVoicePanel").scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } catch (err) {
+      showError(`ライブラリからの参照セットに失敗しました: ${err.message}`);
+    }
+  }
+
+  async function restoreReferenceFromItem(itemId) {
+    const data = await apiJson(`/api/references/restore-from-item/${encodeURIComponent(itemId)}`, {
+      method: "POST",
+    });
+    await setLoadedReference(data);
+  }
+
+  // ---------- v5 Voice Caption Chips ----------
+  function buildVoiceCaptionFromChips() {
+    const baseGender = state.lastSpeechGender === "female" ? "女性" : "男性";
+    const selected = { pitch: [], age: [], timbre: [], vibe: [] };
+    document.querySelectorAll("#v5ChipGroups .chips").forEach((groupEl) => {
+      const group = groupEl.dataset.group;
+      groupEl.querySelectorAll(".chip.selected").forEach((chip) => {
+        selected[group].push(chip.dataset.text);
+      });
+    });
+
+    const parts = [];
+    if (selected.timbre.length > 0) {
+      parts.push(selected.timbre.join("、"));
+    }
+    if (selected.pitch.length > 0) {
+      parts.push(`${selected.pitch[0]}を持つ`);
+    }
+    if (selected.vibe.length > 0) {
+      parts.push(selected.vibe.join("、"));
+    }
+
+    const agePrefix = selected.age.length > 0 ? selected.age[0] : "";
+    const core = `${agePrefix}${baseGender}の声。`;
+    if (parts.length === 0) {
+      return `明瞭で自然な${core}`;
+    }
+    return `${parts.join("、")}${core}`;
+  }
+
+  function bindVoiceChips() {
+    document.querySelectorAll("#v5ChipGroups .chips").forEach((groupEl) => {
+      const mode = groupEl.dataset.mode;
+      groupEl.querySelectorAll(".chip").forEach((chip) => {
+        chip.addEventListener("click", () => {
+          const wasSelected = chip.classList.contains("selected");
+          if (mode === "single") {
+            groupEl.querySelectorAll(".chip").forEach((c) => c.classList.remove("selected"));
+            if (!wasSelected) chip.classList.add("selected");
+          } else {
+            chip.classList.toggle("selected");
+          }
+          $("voiceCaptionInput").value = buildVoiceCaptionFromChips();
+        });
+      });
+    });
+
+    $("btnRebuildCaption").addEventListener("click", () => {
+      $("voiceCaptionInput").value = buildVoiceCaptionFromChips();
+    });
+
+    $("btnClearChips").addEventListener("click", () => {
+      document.querySelectorAll("#v5ChipGroups .chip.selected").forEach((c) => {
+        c.classList.remove("selected");
+      });
+    });
+  }
+
+  // ---------- Sref UI (Single / Blend / Gacha) ----------
+  function buildSrefString() {
+    if (state.srefMode === "single") {
+      const parsed = parseInt($("srefSingleSeed").value || "12345", 10);
+      const seed = Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
+      const t = parseFloat($("srefSingleTemp").value || "1.0");
+      return Math.abs(t - 1.0) > 1e-4 ? `sref:${seed}?t=${t.toFixed(2)}` : `sref:${seed}`;
+    }
+    if (state.srefMode === "blend") {
+      const valid = state.blendRows.filter((r) => Number.isFinite(Number(r.seed)));
+      if (valid.length === 0) return "";
+      const body = valid
+        .map((r) => `${Math.max(0, Math.round(Number(r.seed)))}:${Number(r.weight).toFixed(2)}`)
+        .join(",");
+      const t = parseFloat($("srefBlendTemp").value || "1.0");
+      return Math.abs(t - 1.0) > 1e-4 ? `sref:${body}?t=${t.toFixed(2)}` : `sref:${body}`;
+    }
+    return $("srefFinalInput").value.trim();
+  }
+
+  function syncSrefPreview() {
+    if (state.srefMode !== "gacha") {
+      $("srefFinalInput").value = buildSrefString();
+    }
+  }
+
+  function renderBlendRows() {
+    const container = $("blendRows");
+    container.innerHTML = "";
+    state.blendRows.forEach((row, idx) => {
+      const div = document.createElement("div");
+      div.className = "blend-row";
+      div.innerHTML = `
+        <input type="number" class="blend-seed" min="0" step="1" value="${escapeHtml(row.seed)}" />
+        <button type="button" class="btn btn-ghost btn-xs blend-rand" title="ランダムシード">🎲</button>
+        <input type="range" class="blend-slider" min="0.05" max="1.0" step="0.05" value="${Number(row.weight).toFixed(2)}" />
+        <input type="number" class="blend-weight" min="0.01" max="10" step="0.05" value="${Number(row.weight).toFixed(2)}" />
+        <button type="button" class="btn btn-ghost btn-xs blend-del" title="削除">✕</button>
+      `;
+      const seedEl = div.querySelector(".blend-seed");
+      const randEl = div.querySelector(".blend-rand");
+      const sliderEl = div.querySelector(".blend-slider");
+      const weightEl = div.querySelector(".blend-weight");
+      const delEl = div.querySelector(".blend-del");
+
+      seedEl.addEventListener("input", () => {
+        state.blendRows[idx].seed = parseInt(seedEl.value || "0", 10) || 0;
+        syncSrefPreview();
+      });
+      randEl.addEventListener("click", () => {
+        const s = randomIntSeed();
+        state.blendRows[idx].seed = s;
+        seedEl.value = s;
+        syncSrefPreview();
+      });
+      sliderEl.addEventListener("input", () => {
+        const w = parseFloat(sliderEl.value);
+        state.blendRows[idx].weight = w;
+        weightEl.value = w.toFixed(2);
+        syncSrefPreview();
+      });
+      weightEl.addEventListener("input", () => {
+        const w = parseFloat(weightEl.value || "0.5") || 0.5;
+        state.blendRows[idx].weight = w;
+        if (w >= 0.05 && w <= 1.0) sliderEl.value = w.toFixed(2);
+        syncSrefPreview();
+      });
+      delEl.addEventListener("click", () => {
+        if (state.blendRows.length <= 1) return;
+        state.blendRows.splice(idx, 1);
+        renderBlendRows();
+        syncSrefPreview();
+      });
+      container.appendChild(div);
+    });
+  }
+
+  function parseSrefString(srefStr) {
+    const raw = String(srefStr || "").trim();
+    if (!raw.toLowerCase().startsWith("sref:")) {
+      return { entries: [], temp: 1.0 };
+    }
+    const bodyAndQuery = raw.slice(5);
+    const [bodyPart, queryPart] = bodyAndQuery.split("?");
+    let temp = 1.0;
+    if (queryPart) {
+      const m = queryPart.match(/(?:^|&)t=([0-9.]+)/i);
+      if (m) {
+        const parsedT = parseFloat(m[1]);
+        if (Number.isFinite(parsedT)) temp = parsedT;
+      }
+    }
+    const entries = [];
+    for (const seg of (bodyPart || "").split(",")) {
+      const trimmed = seg.trim();
+      if (!trimmed) continue;
+      const [seedStr, weightStr] = trimmed.split(":");
+      const seed = parseInt(seedStr, 10);
+      if (!Number.isFinite(seed)) continue;
+      const weight = weightStr !== undefined ? parseFloat(weightStr) : 1.0;
+      entries.push({ seed, weight: Number.isFinite(weight) ? weight : 0.5 });
+    }
+    return { entries, temp };
+  }
+
+  function addSeedsToBlend(seeds, targetEngine = null) {
+    if (isSrefEngine(targetEngine)) {
+      state.engine = targetEngine;
+    } else if (!isSrefEngine(state.engine)) {
+      state.engine = "v4.1-sref";
+    }
+    state.voiceInputMode = "standard";
+    state.srefMode = "blend";
+    syncEngineUi();
+    syncSrefModeTabs();
+    for (const item of seeds) {
+      const cleaned = parseInt(typeof item === "object" ? item.seed : item, 10);
+      if (!Number.isFinite(cleaned)) continue;
+      const w = typeof item === "object" && Number.isFinite(item.weight) ? item.weight : 0.5;
+      if (state.blendRows.length < 8) {
+        state.blendRows.push({ seed: cleaned, weight: w });
+      } else {
+        state.blendRows[state.blendRows.length - 1] = { seed: cleaned, weight: w };
+      }
+    }
+    renderBlendRows();
+    syncSrefPreview();
+    $("srefVoicePanel").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  function addSeedToBlend(seedInt) {
+    addSeedsToBlend([{ seed: seedInt, weight: 0.5 }]);
+  }
+
+  function extractSeedsFromSref(srefStr) {
+    return parseSrefString(srefStr).entries;
+  }
+
+  function syncSrefModeTabs() {
+    document.querySelectorAll("#srefModeTabs .subtab").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.srefMode === state.srefMode);
+    });
+    $("srefSinglePane").classList.toggle("hidden", state.srefMode !== "single");
+    $("srefBlendPane").classList.toggle("hidden", state.srefMode !== "blend");
+    $("srefGachaPane").classList.toggle("hidden", state.srefMode !== "gacha");
+    $("srefPreviewBox").classList.toggle("hidden", state.srefMode === "gacha");
+  }
+
+  // ---------- VRAM Conflict Guard ----------
+  async function ensureVramReadyBeforeInference() {
+    const check = await apiJson("/api/system/vram-check");
+    if (!check.has_conflict || !check.processes || check.processes.length === 0) {
+      return true;
+    }
+    const modal = $("vramConflictModal");
+    const names = [...new Set(check.processes.map((p) => p.name))].join(", ");
+    $("vramModalMessage").textContent =
+      `audio.cpp 関連のプロセス（${names}）が起動しています。VRAM確保のために終了してから生成しますか？`;
+    $("vramModalProcList").innerHTML = check.processes
+      .map(
+        (p) =>
+          `<li><strong>${escapeHtml(p.name)}</strong> (PID: ${p.pid}) ${escapeHtml(p.cmdline || "")}</li>`
+      )
+      .join("");
+
+    modal.classList.remove("hidden");
+
+    return new Promise((resolve) => {
+      const cleanup = () => {
+        modal.classList.add("hidden");
+        $("btnVramKillAndRun").onclick = null;
+        $("btnVramIgnoreAndRun").onclick = null;
+        $("btnVramCancel").onclick = null;
+      };
+
+      $("btnVramKillAndRun").onclick = async () => {
+        $("btnVramKillAndRun").disabled = true;
+        try {
+          const pids = check.processes.map((p) => p.pid);
+          await apiJson("/api/system/kill-processes", {
+            method: "POST",
+            body: JSON.stringify({ pids }),
+          });
+          cleanup();
+          resolve(true);
+        } catch (err) {
+          showError(`プロセス終了に失敗しました: ${err.message}`);
+          cleanup();
+          resolve(false);
+        } finally {
+          $("btnVramKillAndRun").disabled = false;
+        }
+      };
+
+      $("btnVramIgnoreAndRun").onclick = () => {
+        cleanup();
+        resolve(true);
+      };
+
+      $("btnVramCancel").onclick = () => {
+        cleanup();
+        resolve(false);
+      };
+    });
+  }
+
+  // ---------- Generation ----------
+  function safeNumber(raw, fallback) {
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : fallback;
+  }
+
+  function collectParams() {
+    const seedRaw = $("paramSeed").value.trim();
+    const parsedSeed = seedRaw === "" ? null : parseInt(seedRaw, 10);
+    const durRaw = $("paramDurationScale").value.trim();
+    const isRef = state.voiceInputMode === "ref_file";
+    const params = {
+      seed: parsedSeed !== null && Number.isFinite(parsedSeed) ? parsedSeed : null,
+      num_steps: Math.max(1, Math.round(safeNumber($("paramSteps").value || "40", 40))),
+      cfg_scale_text: safeNumber($("paramCfgText").value || "3.0", 3.0),
+    };
+    if (durRaw !== "") {
+      params.duration_scale = safeNumber(durRaw, 1.0);
+    }
+    const hasStyle = $("styleCaptionInput").value.trim() !== "";
+    if (state.engine === "v5-small") {
+      if (!isRef) {
+        params.cfg_scale_voice = safeNumber($("paramCfgVoice").value || "3.0", 3.0);
+      } else {
+        params.cfg_scale_speaker = safeNumber($("paramCfgSpeaker").value || "5.0", 5.0);
+      }
+      params.cfg_scale_style = safeNumber($("paramCfgStyle").value || "5.0", 5.0);
+      params.cfg_scale_tag = safeNumber($("paramCfgTag").value || "2.0", 2.0);
+    } else if (state.engine === "v5-sref") {
+      params.cfg_scale_speaker = safeNumber($("paramCfgSpeaker").value || "5.0", 5.0);
+      if (hasStyle) {
+        params.cfg_scale_style = safeNumber($("paramCfgStyle").value || "5.0", 5.0);
+      }
+      params.cfg_scale_tag = safeNumber($("paramCfgTag").value || "5.0", 5.0);
+    } else {
+      params.cfg_scale_speaker = safeNumber($("paramCfgSpeaker").value || "5.0", 5.0);
+      if (hasStyle) {
+        params.cfg_scale_style = safeNumber($("paramCfgStyle").value || "5.0", 5.0);
+      }
+    }
+    return params;
+  }
+
+  function showGenerationResult(data) {
+    state.currentGen = data;
+    $("resultCard").classList.remove("hidden");
+    const audioUrl = `${data.audio_url}?t=${Date.now()}`;
+    const audioEl = $("resultAudio");
+    audioEl.src = audioUrl;
+    audioEl.load();
+    $("resultDownloadLink").href = data.audio_url;
+    $("resultDownloadLink").download = `koe_${data.generation_id}.wav`;
+    const refNote = data.ref_filename ? ` | 参照: ${data.ref_filename}` : "";
+    $("resultMeta").textContent =
+      `Engine: ${data.engine}${refNote} | 時間: ${data.duration_sec}s | 推論: ${data.elapsed_sec}s | ${data.sample_rate}Hz`;
+    $("saveFeedback").textContent = "";
+    if (!$("saveName").value.trim()) {
+      if (data.ref_filename) {
+        const stem = data.ref_filename.replace(/\.(speaker\.safetensors|wav)$/i, "");
+        $("saveName").value = `${stem}_clone`;
+      } else if (isSrefEngine(data.engine) && data.sref) {
+        const prefix = data.engine === "v5-sref" ? "v5_" : "";
+        $("saveName").value = `${prefix}${data.sref.replace(/[:?,=]/g, "_")}`;
+      } else {
+        $("saveName").value = "新規ボイス";
+      }
+    }
+    refreshStatus();
+  }
+
+  async function runSingleGenerate() {
+    showError(null);
+    const isRef = state.voiceInputMode === "ref_file";
+    if (isRef) {
+      if (!state.refFile) {
+        showError("参照ファイル（.wav または .speaker.safetensors）を選択してください。");
+        return;
+      }
+      const compat = getRefCompatibilityIssue();
+      if (compat && compat.blocked) {
+        showError(compat.message);
+        return;
+      }
+    }
+
+    const proceed = await ensureVramReadyBeforeInference();
+    if (!proceed) return;
+
+    const spinner = $("generateSpinner");
+    state.isGenerating = true;
+    syncVoiceModeUi();
+    spinner.classList.remove("hidden");
+
+    try {
+      const payload = {
+        engine: state.engine,
+        text: $("ttsTextInput").value,
+        voice_caption: state.engine === "v5-small" && !isRef ? $("voiceCaptionInput").value : null,
+        style_caption: $("styleCaptionInput").value,
+        sref: isSrefEngine(state.engine) && !isRef ? $("srefFinalInput").value.trim() : null,
+        ref_id: isRef && state.refFile ? state.refFile.ref_id : null,
+        params: collectParams(),
+      };
+      const res = await apiJson("/api/generate", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      showGenerationResult(res);
+    } catch (err) {
+      showError(`音声生成エラー: ${err.message}`);
+    } finally {
+      state.isGenerating = false;
+      spinner.classList.add("hidden");
+      syncVoiceModeUi();
+      refreshStatus();
+    }
+  }
+
+  // ---------- Gacha ----------
+  async function runGacha() {
+    showError(null);
+    const proceed = await ensureVramReadyBeforeInference();
+    if (!proceed) return;
+
+    const count = Math.max(1, Math.min(20, parseInt($("gachaCount").value || "5", 10)));
+    const startSeed = Math.max(0, parseInt($("gachaStartSeed").value || "100", 10));
+    const mode = $("gachaMode").value;
+    const temp = parseFloat($("gachaTemp").value || "1.0");
+    const seeds = [];
+    for (let i = 0; i < count; i++) {
+      seeds.push(mode === "random" ? randomIntSeed() : startSeed + i);
+    }
+
+    const controller = new AbortController();
+    state.gachaAbort = controller;
+    $("btnStartGacha").disabled = true;
+    $("btnStopGacha").classList.remove("hidden");
+    $("gachaResults").innerHTML = "";
+    $("gachaProgressText").textContent = `0 / ${count} 件生成中...`;
+
+    try {
+      const resp = await fetch("/api/generate/gacha", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          engine: isSrefEngine(state.engine) ? state.engine : "v4.1-sref",
+          text: $("ttsTextInput").value,
+          style_caption: $("styleCaptionInput").value,
+          seeds,
+          temperature: temp,
+          params: collectParams(),
+        }),
+      });
+      if (!resp.ok || !resp.body) {
+        const errText = await resp.text();
+        throw new Error(errText || `HTTP ${resp.status}`);
+      }
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const ev = JSON.parse(line);
+          if (ev.type === "item") {
+            $("gachaProgressText").textContent = `${ev.index + 1} / ${ev.total} 件完了`;
+            appendGachaCard(ev);
+          } else if (ev.type === "error") {
+            $("gachaProgressText").textContent = `${ev.index + 1} / ${ev.total} エラー`;
+            showError(`ガチャ生成エラー (${ev.sref}): ${ev.detail}`);
+          } else if (ev.type === "done") {
+            $("gachaProgressText").textContent = `完了（${ev.total} 件）`;
+          }
+        }
+      }
+    } catch (err) {
+      if (err.name === "AbortError") {
+        $("gachaProgressText").textContent = "停止しました";
+      } else {
+        showError(`ガチャ生成エラー: ${err.message}`);
+      }
+    } finally {
+      state.gachaAbort = null;
+      $("btnStartGacha").disabled = false;
+      $("btnStopGacha").classList.add("hidden");
+      refreshStatus();
+    }
+  }
+
+  function appendGachaCard(ev) {
+    const card = document.createElement("div");
+    card.className = "gacha-item";
+    card.innerHTML = `
+      <div class="gacha-item-head">
+        <strong>${escapeHtml(ev.sref)}</strong>
+        <span class="hint">${ev.duration_sec}s / 推論 ${ev.elapsed_sec}s</span>
+      </div>
+      <audio controls src="${ev.audio_url}" class="audio-player"></audio>
+      <div class="gacha-item-actions">
+        <button type="button" class="btn btn-secondary btn-xs btn-adopt">このシードを採用</button>
+        <button type="button" class="btn btn-ghost btn-xs btn-add-blend">＋ブレンドに追加</button>
+        <button type="button" class="btn btn-success btn-xs btn-quick-save">💾 ライブラリ保存</button>
+      </div>
+    `;
+    card.querySelector(".btn-adopt").addEventListener("click", () => {
+      state.srefMode = "single";
+      syncSrefModeTabs();
+      $("srefSingleSeed").value = ev.seed;
+      $("srefFinalInput").value = ev.sref;
+      showGenerationResult(ev);
+    });
+    card.querySelector(".btn-add-blend").addEventListener("click", () => {
+      addSeedToBlend(ev.seed);
+    });
+    card.querySelector(".btn-quick-save").addEventListener("click", () => {
+      $("saveName").value = `sref_${ev.seed}`;
+      showGenerationResult(ev);
+      $("resultCard").scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+    $("gachaResults").appendChild(card);
+  }
+
+  // ---------- Library ----------
+  async function loadAllLibrary() {
+    const data = await apiJson("/api/library?gender=all");
+    state.allLibraryItems = data.items || [];
+    return state.allLibraryItems;
+  }
+
+  async function loadLibrary() {
+    const q = $("librarySearchInput").value.trim();
+    const params = new URLSearchParams();
+    if (state.genderTab === "favorite") {
+      params.set("gender", "all");
+      params.set("favorite", "true");
+    } else {
+      params.set("gender", state.genderTab);
+    }
+    if (q) params.set("q", q);
+
+    const isUnfilteredAll = state.genderTab === "all" && !q;
+    if (isUnfilteredAll) {
+      const data = await apiJson(`/api/library?${params.toString()}`);
+      state.libraryItems = data.items || [];
+      state.allLibraryItems = state.libraryItems;
+    } else {
+      const [data, allData] = await Promise.all([
+        apiJson(`/api/library?${params.toString()}`),
+        apiJson("/api/library?gender=all"),
+      ]);
+      state.libraryItems = data.items || [];
+      state.allLibraryItems = allData.items || [];
+    }
+    renderLibrary();
+  }
+
+  function renderLibrary() {
+    const list = $("libraryList");
+    const items = state.libraryItems;
+    $("libraryCountBadge").textContent = `${items.length} 件`;
+    if (items.length === 0) {
+      list.innerHTML = `<div class="card"><p class="hint">該当する声はまだありません。左のスタジオで音声を生成して保存できます。</p></div>`;
+      return;
+    }
+
+    list.innerHTML = "";
+    items.forEach((item) => {
+      const card = document.createElement("div");
+      card.className = "lib-card";
+      const genderLabel =
+        item.gender === "male" ? "男性" : item.gender === "female" ? "女性" : "その他";
+      const genderClass =
+        item.gender === "male" ? "tag-male" : item.gender === "female" ? "tag-female" : "";
+      const voiceSummary =
+        item.ref_kind === "wav"
+          ? `参照WAV: ${item.ref_filename || "-"}`
+          : item.ref_kind === "speaker_embed"
+          ? `参照Embed: ${item.ref_filename || "-"}`
+          : isSrefEngine(item.engine)
+          ? `sref: ${item.sref || "-"}`
+          : `Voice: ${item.voice_caption || "（未指定）"}`;
+      const styleSummary = item.style_caption ? ` | Style: ${item.style_caption}` : "";
+      const srefEntries =
+        isSrefEngine(item.engine) && item.sref ? extractSeedsFromSref(item.sref) : [];
+
+      card.innerHTML = `
+        <div class="lib-card-top">
+          <div>
+            <div class="lib-title">${escapeHtml(item.name)}</div>
+            <div class="lib-badges">
+              <span class="tag-badge ${genderClass}">${genderLabel}</span>
+              <span class="tag-badge tag-engine">${escapeHtml(item.engine)}</span>
+              ${item.ref_kind ? `<span class="tag-badge">${item.ref_kind === "wav" ? "参照WAV" : "参照Embed"}</span>` : ""}
+              <span class="tag-badge">${item.duration_sec}s / ${item.sample_rate}Hz</span>
+            </div>
+          </div>
+          <button type="button" class="fav-btn ${item.favorite ? "active" : ""}" title="お気に入り切替">★</button>
+        </div>
+        <div class="lib-meta">${escapeHtml(voiceSummary + styleSummary)}</div>
+        ${item.memo ? `<div class="lib-meta">メモ: ${escapeHtml(item.memo)}</div>` : ""}
+        <audio controls src="${item.audio_url}" class="audio-player"></audio>
+        <div class="lib-actions">
+          <button type="button" class="btn btn-secondary btn-xs btn-use-as-ref">🎙 参照にセット</button>
+          <button type="button" class="btn btn-secondary btn-xs btn-apply">設定を再現</button>
+          ${srefEntries.length > 0 ? `<button type="button" class="btn btn-ghost btn-xs btn-lib-blend">＋ブレンドに追加</button>` : ""}
+          <button type="button" class="btn btn-ghost btn-xs btn-copy-path">WAVパスコピー</button>
+          <a class="btn btn-ghost btn-xs" href="${item.audio_url}?download=1" download>⬇ WAV</a>
+          <button type="button" class="btn btn-ghost btn-xs btn-edit">編集</button>
+          <button type="button" class="btn btn-ghost btn-xs btn-del">削除</button>
+        </div>
+      `;
+
+      card.querySelector(".fav-btn").addEventListener("click", async () => {
+        await apiJson(`/api/library/${item.id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ favorite: !item.favorite }),
+        });
+        await loadLibrary();
+      });
+
+      card.querySelector(".btn-use-as-ref").addEventListener("click", () => {
+        setReferenceFromLibrary(item.id);
+      });
+
+      card.querySelector(".btn-apply").addEventListener("click", async () => {
+        showError(null);
+        state.engine =
+          item.engine === "v5-sref" || item.engine === "v4.1-sref" ? item.engine : "v5-small";
+        $("styleCaptionInput").value = item.style_caption || "";
+        if (item.text) $("ttsTextInput").value = item.text;
+        if (item.params && item.params.cfg_scale_tag !== undefined) {
+          $("paramCfgTag").value = item.params.cfg_scale_tag;
+        }
+        if (item.gender === "male" || item.gender === "female") {
+          state.genderTab = item.gender;
+          syncGenderUi();
+        }
+
+        if (item.ref_kind === "wav" || item.ref_kind === "speaker_embed") {
+          state.voiceInputMode = "ref_file";
+          syncEngineUi();
+          try {
+            await restoreReferenceFromItem(item.id);
+            $("refFileVoicePanel").scrollIntoView({ behavior: "smooth", block: "nearest" });
+          } catch (err) {
+            showError(`参照ファイルの復元に失敗しました: ${err.message}`);
+          }
+          return;
+        }
+
+        state.voiceInputMode = "standard";
+        syncEngineUi();
+        if (state.engine === "v5-small") {
+          $("voiceCaptionInput").value = item.voice_caption || "";
+        } else {
+          const srefStr = item.sref || "sref:12345";
+          const parsed = parseSrefString(srefStr);
+          if (parsed.entries.length > 1) {
+            state.srefMode = "blend";
+            state.blendRows = parsed.entries;
+            $("srefBlendTemp").value = parsed.temp.toFixed(2);
+            $("srefBlendTempVal").textContent = parsed.temp.toFixed(2);
+            syncSrefModeTabs();
+            renderBlendRows();
+          } else {
+            state.srefMode = "single";
+            syncSrefModeTabs();
+            if (parsed.entries.length === 1) {
+              $("srefSingleSeed").value = parsed.entries[0].seed;
+            }
+            $("srefSingleTemp").value = parsed.temp.toFixed(2);
+            $("srefSingleTempVal").textContent = parsed.temp.toFixed(2);
+          }
+          $("srefFinalInput").value = srefStr;
+        }
+      });
+
+      const blendBtn = card.querySelector(".btn-lib-blend");
+      if (blendBtn && srefEntries.length > 0) {
+        blendBtn.addEventListener("click", () => addSeedsToBlend(srefEntries, item.engine));
+      }
+
+      card.querySelector(".btn-copy-path").addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(item.wav_path);
+          blendBtn && (blendBtn.blur());
+          card.querySelector(".btn-copy-path").textContent = "コピー済み ✓";
+          setTimeout(() => {
+            card.querySelector(".btn-copy-path").textContent = "WAVパスコピー";
+          }, 1500);
+        } catch {
+          prompt("WAVファイルパス:", item.wav_path);
+        }
+      });
+
+      card.querySelector(".btn-edit").addEventListener("click", () => {
+        $("editItemId").value = item.id;
+        $("editName").value = item.name;
+        $("editGender").value = item.gender;
+        $("editMemo").value = item.memo || "";
+        $("editModal").classList.remove("hidden");
+      });
+
+      card.querySelector(".btn-del").addEventListener("click", async () => {
+        if (!confirm(`「${item.name}」のWAVと設定JSONを削除しますか？`)) return;
+        await apiJson(`/api/library/${item.id}`, { method: "DELETE" });
+        await loadLibrary();
+      });
+
+      list.appendChild(card);
+    });
+  }
+
+  // ---------- Status & Settings Modal ----------
+  async function refreshStatus() {
+    try {
+      const st = await apiJson("/api/system/status");
+      if (st.gpu && st.gpu.available) {
+        $("gpuStatusPill").textContent =
+          `VRAM: ${st.gpu.memory_used_mb} / ${st.gpu.memory_total_mb} MiB`;
+      } else {
+        $("gpuStatusPill").textContent = "VRAM: N/A";
+      }
+      const active = st.engine_status?.active_engine;
+      $("engineStatusPill").textContent = active ? `ロード中: ${active}` : "Model: 未ロード";
+
+      const cur = st.engine_status?.engines?.[state.engine];
+      if (cur && !cur.installed && cur.install_error) {
+        showError(`エンジン未導入 (${state.engine}): ${cur.install_error}`);
+      }
+    } catch {
+      // ignore transient poll errors
+    }
+  }
+
+  function renderMonitoredProcesses() {
+    const container = $("monitoredProcessList");
+    container.innerHTML = "";
+    state.monitoredProcessesDraft.forEach((procName, idx) => {
+      const span = document.createElement("span");
+      span.className = "monitored-chip";
+      span.innerHTML = `${escapeHtml(procName)} <button type="button" title="削除">✕</button>`;
+      span.querySelector("button").addEventListener("click", () => {
+        state.monitoredProcessesDraft.splice(idx, 1);
+        renderMonitoredProcesses();
+        refreshGpuProcesses();
+      });
+      container.appendChild(span);
+    });
+  }
+
+  async function refreshGpuProcesses() {
+    const box = $("gpuProcessList");
+    box.innerHTML = `<span class="hint">取得中...</span>`;
+    try {
+      const data = await apiJson("/api/system/gpu-processes");
+      const procs = data.processes || [];
+      if (procs.length === 0) {
+        box.innerHTML = `<span class="hint">現在VRAMを占有しているプロセスは検出されませんでした。</span>`;
+        return;
+      }
+      box.innerHTML = "";
+      procs.forEach((p) => {
+        const nameLower = (p.name || "").toLowerCase();
+        const inDraft = state.monitoredProcessesDraft.some(
+          (m) => m.toLowerCase() === nameLower || m.toLowerCase() === nameLower.replace(/\.exe$/, "")
+        );
+        const row = document.createElement("div");
+        row.className = "gpu-proc-row";
+        const vramText = p.used_vram_mb != null ? `${p.used_vram_mb} MiB` : "使用中";
+        row.innerHTML = `
+          <div>
+            <strong>${escapeHtml(p.name)}</strong> (PID: ${p.pid})
+            <span class="hint">· ${vramText} · ${escapeHtml(p.kind || "")}${p.is_self ? " · 自アプリ" : ""}</span>
+          </div>
+        `;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn btn-xs " + (inDraft ? "btn-ghost" : "btn-secondary");
+        if (p.is_self) {
+          btn.textContent = "自アプリ(除外)";
+          btn.disabled = true;
+        } else if (inDraft) {
+          btn.textContent = "監視中";
+          btn.disabled = true;
+        } else {
+          btn.textContent = "＋監視対象に追加";
+          btn.addEventListener("click", () => {
+            if (!state.monitoredProcessesDraft.includes(p.name)) {
+              state.monitoredProcessesDraft.push(p.name);
+              renderMonitoredProcesses();
+              refreshGpuProcesses();
+            }
+          });
+        }
+        row.appendChild(btn);
+        box.appendChild(row);
+      });
+    } catch (err) {
+      box.innerHTML = `<span class="hint">取得エラー: ${escapeHtml(err.message)}</span>`;
+    }
+  }
+
+  async function openSettingsModal() {
+    const cfg = await apiJson("/api/config");
+    state.config = cfg;
+    state.monitoredProcessesDraft = [...(cfg.vram_conflict_processes || [])];
+    $("cfgAutoUnload").checked = !!cfg.auto_unload_on_switch;
+    $("cfgWaitSec").value = cfg.vram_release_wait_sec ?? 0.8;
+    const srefCfg = cfg.sref || {};
+    $("cfgSrefStripBrackets").checked = srefCfg.strip_outer_brackets !== false;
+    $("cfgSrefAutoCleanRef").checked = srefCfg.auto_clean_ref_wav !== false;
+    $("cfgSrefClientSplit").checked = srefCfg.client_sentence_split !== false;
+    $("cfgSrefSentencePause").value = srefCfg.sentence_pause_sec ?? 0.30;
+    $("cfgSrefStripPeriod").checked = Boolean(srefCfg.strip_trailing_period);
+    $("cfgSrefDefaultDurScale").value = Number(srefCfg.default_duration_scale ?? 1.05).toFixed(2);
+    $("cfgSrefTailGuard").checked = srefCfg.tail_guard_enabled !== false;
+    $("cfgSrefKeepTail").checked = Boolean(srefCfg.keep_tail);
+    const v5SrefCfg = cfg.v5_sref || {};
+    $("cfgV5SrefStripBrackets").checked = v5SrefCfg.strip_outer_brackets !== false;
+    $("cfgV5SrefAutoCleanRef").checked = v5SrefCfg.auto_clean_ref_wav !== false;
+    $("cfgV5SrefAutoSplitMulti").checked = v5SrefCfg.auto_split_multi_sentence !== false;
+    $("cfgV5SrefClientSplit").checked = Boolean(v5SrefCfg.client_sentence_split);
+    $("cfgV5SrefDefaultDurScale").value = Number(v5SrefCfg.default_duration_scale ?? 1.05).toFixed(2);
+    $("cfgV5SrefTailGuard").checked = v5SrefCfg.tail_guard_enabled !== false;
+    $("cfgV5SrefKeepTail").checked = Boolean(v5SrefCfg.keep_tail);
+    $("settingsFeedback").textContent = "";
+    renderMonitoredProcesses();
+    $("settingsModal").classList.remove("hidden");
+    refreshGpuProcesses();
+  }
+
+  // ---------- Event Wiring ----------
+  async function init() {
+    try {
+      const cfg = await apiJson("/api/config");
+      state.config = cfg;
+      if (cfg.default_engine === "v4.1-sref" || cfg.default_engine === "v5-sref") {
+        state.engine = cfg.default_engine;
+      } else {
+        state.engine = "v5-small";
+      }
+    } catch {
+      // keep defaults
+    }
+
+    syncGenderUi();
+    syncEngineUi();
+    syncSrefModeTabs();
+    renderBlendRows();
+    syncSrefPreview();
+    $("voiceCaptionInput").value = buildVoiceCaptionFromChips();
+
+    document.querySelectorAll("#genderTabs .tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.genderTab = btn.dataset.gender;
+        syncGenderUi();
+        if (state.genderTab === "male" || state.genderTab === "female") {
+          $("voiceCaptionInput").value = buildVoiceCaptionFromChips();
+        }
+        loadLibrary();
+      });
+    });
+
+    document.querySelectorAll("#engineSwitch .engine-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextEngine = btn.dataset.engine;
+        state.engine = nextEngine;
+        if (nextEngine === "v5-sref" && Number($("paramCfgTag").value) === 2.0) {
+          $("paramCfgTag").value = "5.0";
+        } else if (nextEngine === "v5-small" && Number($("paramCfgTag").value) === 5.0) {
+          $("paramCfgTag").value = "2.0";
+        }
+        showError(null);
+        syncEngineUi();
+        refreshStatus();
+      });
+    });
+
+    bindVoiceChips();
+
+    // Voice input mode tabs & reference file upload
+    document.querySelectorAll("#voiceInputModeTabs .subtab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.voiceInputMode = btn.dataset.voiceMode || "standard";
+        showError(null);
+        syncVoiceModeUi();
+      });
+    });
+
+    const refDropzone = $("refDropzone");
+    const refFileInput = $("refFileInput");
+    $("btnPickRefFile").addEventListener("click", (e) => {
+      e.stopPropagation();
+      refFileInput.click();
+    });
+    refDropzone.addEventListener("click", () => refFileInput.click());
+    refDropzone.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        refFileInput.click();
+      }
+    });
+    refFileInput.addEventListener("change", (e) => {
+      const f = e.target.files?.[0];
+      if (f) uploadReferenceFile(f);
+      e.target.value = "";
+    });
+    ["dragenter", "dragover"].forEach((evName) => {
+      refDropzone.addEventListener(evName, (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        refDropzone.classList.add("dragover");
+      });
+    });
+    ["dragleave", "drop"].forEach((evName) => {
+      refDropzone.addEventListener(evName, (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        refDropzone.classList.remove("dragover");
+      });
+    });
+    refDropzone.addEventListener("drop", (e) => {
+      const f = e.dataTransfer?.files?.[0];
+      if (f) uploadReferenceFile(f);
+    });
+    $("btnClearRefFile").addEventListener("click", () => clearReferenceFile());
+    $("btnSwitchToV5FromRef").addEventListener("click", () => {
+      state.engine = "v5-small";
+      showError(null);
+      syncEngineUi();
+      refreshStatus();
+    });
+
+    // Style presets
+    document.querySelectorAll("#stylePresets .chip").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        $("styleCaptionInput").value = btn.dataset.style;
+      });
+    });
+    $("btnClearStyle").addEventListener("click", () => {
+      $("styleCaptionInput").value = "";
+    });
+
+    // Text presets & v5 tags
+    document.querySelectorAll(".preset-text-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        $("ttsTextInput").value = btn.dataset.text;
+      });
+    });
+    document.querySelectorAll("#v5InlineTagRow .chip-tag").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const ta = $("ttsTextInput");
+        const start = ta.selectionStart ?? ta.value.length;
+        const end = ta.selectionEnd ?? ta.value.length;
+        if (btn.dataset.insert) {
+          const ins = btn.dataset.insert;
+          ta.value = ta.value.slice(0, start) + ins + ta.value.slice(end);
+          ta.focus();
+          ta.setSelectionRange(start + ins.length, start + ins.length);
+        } else if (btn.dataset.wrap) {
+          const [openTag, closeTag] = btn.dataset.wrap.split("|");
+          const selectedText = ta.value.slice(start, end) || "ここだけの話";
+          const rep = `${openTag}${selectedText}${closeTag}`;
+          ta.value = ta.value.slice(0, start) + rep + ta.value.slice(end);
+          ta.focus();
+        }
+      });
+    });
+
+    // Sref controls
+    document.querySelectorAll("#srefModeTabs .subtab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.srefMode = btn.dataset.srefMode;
+        syncSrefModeTabs();
+        syncSrefPreview();
+      });
+    });
+    $("srefSingleSeed").addEventListener("input", syncSrefPreview);
+    $("btnRandomSeed").addEventListener("click", () => {
+      $("srefSingleSeed").value = randomIntSeed();
+      syncSrefPreview();
+    });
+    $("srefSingleTemp").addEventListener("input", () => {
+      $("srefSingleTempVal").textContent = Number($("srefSingleTemp").value).toFixed(2);
+      syncSrefPreview();
+    });
+    $("srefBlendTemp").addEventListener("input", () => {
+      $("srefBlendTempVal").textContent = Number($("srefBlendTemp").value).toFixed(2);
+      syncSrefPreview();
+    });
+    $("gachaTemp").addEventListener("input", () => {
+      $("gachaTempVal").textContent = Number($("gachaTemp").value).toFixed(2);
+    });
+    $("btnAddBlendRow").addEventListener("click", () => {
+      if (state.blendRows.length >= 8) return;
+      state.blendRows.push({ seed: randomIntSeed(), weight: 0.5 });
+      renderBlendRows();
+      syncSrefPreview();
+    });
+    $("btnNormalizeBlend").addEventListener("click", () => {
+      const n = state.blendRows.length || 1;
+      const w = Number((1.0 / n).toFixed(2));
+      state.blendRows.forEach((r) => (r.weight = w));
+      renderBlendRows();
+      syncSrefPreview();
+    });
+
+    // Generate & Gacha
+    $("btnGenerate").addEventListener("click", runSingleGenerate);
+    $("btnStartGacha").addEventListener("click", runGacha);
+    $("btnStopGacha").addEventListener("click", () => {
+      if (state.gachaAbort) state.gachaAbort.abort();
+    });
+
+    // Save to library
+    $("saveLibraryForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!state.currentGen) return;
+      try {
+        const res = await apiJson("/api/library", {
+          method: "POST",
+          body: JSON.stringify({
+            generation_id: state.currentGen.generation_id,
+            name: $("saveName").value,
+            gender: $("saveGender").value,
+            favorite: $("saveFavorite").checked,
+            memo: $("saveMemo").value,
+          }),
+        });
+        $("saveFeedback").textContent = `保存完了: ${res.item.wav_file}`;
+        await loadLibrary();
+      } catch (err) {
+        showError(`ライブラリ保存エラー: ${err.message}`);
+      }
+    });
+
+    // Library search & refresh
+    $("librarySearchInput").addEventListener("input", () => loadLibrary());
+    $("btnRefreshLibrary").addEventListener("click", () => loadLibrary());
+
+    // Unload VRAM
+    $("btnUnloadVram").addEventListener("click", async () => {
+      await apiJson("/api/engines/unload", { method: "POST" });
+      await refreshStatus();
+    });
+
+    // Settings modal
+    $("btnOpenSettings").addEventListener("click", openSettingsModal);
+    $("btnCloseSettings").addEventListener("click", () => $("settingsModal").classList.add("hidden"));
+    $("btnCancelSettings").addEventListener("click", () => $("settingsModal").classList.add("hidden"));
+    $("btnRefreshGpuProcs").addEventListener("click", refreshGpuProcesses);
+    $("btnAddMonitoredProcess").addEventListener("click", () => {
+      const val = $("newMonitoredProcess").value.trim();
+      if (!val) return;
+      if (!state.monitoredProcessesDraft.includes(val)) {
+        state.monitoredProcessesDraft.push(val);
+        renderMonitoredProcesses();
+        refreshGpuProcesses();
+      }
+      $("newMonitoredProcess").value = "";
+    });
+    $("btnSaveSettings").addEventListener("click", async () => {
+      try {
+        const pauseVal = parseFloat($("cfgSrefSentencePause").value || "0.30");
+        const srefDurVal = parseFloat($("cfgSrefDefaultDurScale").value || "1.05");
+        const v5DurVal = parseFloat($("cfgV5SrefDefaultDurScale").value || "1.05");
+        const clampDur = (v) => (Number.isFinite(v) ? Math.max(1.0, Math.min(1.15, Number(v.toFixed(2)))) : 1.05);
+        const updated = await apiJson("/api/config", {
+          method: "PATCH",
+          body: JSON.stringify({
+            vram_conflict_processes: state.monitoredProcessesDraft,
+            auto_unload_on_switch: $("cfgAutoUnload").checked,
+            vram_release_wait_sec: parseFloat($("cfgWaitSec").value || "0.8"),
+            sref: {
+              strip_outer_brackets: $("cfgSrefStripBrackets").checked,
+              auto_clean_ref_wav: $("cfgSrefAutoCleanRef").checked,
+              client_sentence_split: $("cfgSrefClientSplit").checked,
+              sentence_pause_sec: Number.isFinite(pauseVal) ? Math.max(0, Math.min(2.0, pauseVal)) : 0.30,
+              strip_trailing_period: $("cfgSrefStripPeriod").checked,
+              default_duration_scale: clampDur(srefDurVal),
+              tail_guard_enabled: $("cfgSrefTailGuard").checked,
+              keep_tail: $("cfgSrefKeepTail").checked,
+            },
+            v5_sref: {
+              strip_outer_brackets: $("cfgV5SrefStripBrackets").checked,
+              auto_clean_ref_wav: $("cfgV5SrefAutoCleanRef").checked,
+              auto_split_multi_sentence: $("cfgV5SrefAutoSplitMulti").checked,
+              client_sentence_split: $("cfgV5SrefClientSplit").checked,
+              default_duration_scale: clampDur(v5DurVal),
+              tail_guard_enabled: $("cfgV5SrefTailGuard").checked,
+              keep_tail: $("cfgV5SrefKeepTail").checked,
+            },
+          }),
+        });
+        state.config = updated;
+        if (typeof window.KoeSeedBatchSyncConfig === "function") {
+          window.KoeSeedBatchSyncConfig(updated);
+        }
+        $("settingsFeedback").textContent = "config.json に保存しました ✓";
+        setTimeout(() => $("settingsModal").classList.add("hidden"), 500);
+      } catch (err) {
+        $("settingsFeedback").textContent = `保存エラー: ${err.message}`;
+      }
+    });
+
+    // Edit modal
+    $("btnCloseEdit").addEventListener("click", () => $("editModal").classList.add("hidden"));
+    $("btnCancelEdit").addEventListener("click", () => $("editModal").classList.add("hidden"));
+    $("btnSaveEdit").addEventListener("click", async () => {
+      const id = $("editItemId").value;
+      await apiJson(`/api/library/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          name: $("editName").value,
+          gender: $("editGender").value,
+          memo: $("editMemo").value,
+        }),
+      });
+      $("editModal").classList.add("hidden");
+      await loadLibrary();
+    });
+
+    await refreshStatus();
+    await loadLibrary();
+    setInterval(refreshStatus, 8000);
+  }
+
+  window.KoeSeedShared = {
+    apiJson,
+    escapeHtml,
+    randomIntSeed,
+    ensureVramReadyBeforeInference,
+    refreshStatus,
+    loadLibrary,
+    loadAllLibrary,
+    getLibraryItems: () => state.allLibraryItems || [],
+  };
+
+  document.addEventListener("DOMContentLoaded", init);
+})();

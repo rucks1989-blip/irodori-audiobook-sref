@@ -1,0 +1,35 @@
+{
+  "project_id": "sample_project",
+  "characters": [
+    {
+      "character_id": "narrator",
+      "display_name": "ナレーター",
+      "aliases": [],
+      "role": "narrator",
+      "status": "main",
+      "casting_hint": "落ち着いた中性的な語り口。聞き取りやすい標準的なテンポ。",
+      "line_count": 2,
+      "dialogue_line_count": 0
+    },
+    {
+      "character_id": "haruka",
+      "display_name": "ハルカ",
+      "aliases": ["ハル"],
+      "role": "character",
+      "status": "main",
+      "casting_hint": "明るく軽快な若い女性の声。好奇心旺盛な話し方。",
+      "line_count": 2,
+      "dialogue_line_count": 2
+    },
+    {
+      "character_id": "ren",
+      "display_name": "レン",
+      "aliases": [],
+      "role": "character",
+      "status": "main",
+      "casting_hint": "穏やかで少し低めの若い男性の声。落ち着いた口調。",
+      "line_count": 1,
+      "dialogue_line_count": 1
+    }
+  ]
+}

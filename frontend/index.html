@@ -1,0 +1,933 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>koe-seed — Irodori-TTS 声づくり・声カタログ</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-title">koe-seed</span>
+        <span class="brand-sub">Irodori-TTS Voice Studio &amp; Reference WAV Catalog</span>
+      </div>
+      <nav class="main-tabs" id="mainModeTabs" aria-label="メイン機能切替">
+        <button type="button" class="main-tab-btn active" data-main-tab="studio">声づくりスタジオ</button>
+        <button type="button" class="main-tab-btn" data-main-tab="batch">バッチ生成（オーディオブック）</button>
+      </nav>
+      <nav class="gender-tabs" id="genderTabs" aria-label="性別・表示切替">
+        <button type="button" class="tab-btn active" data-gender="male">男性</button>
+        <button type="button" class="tab-btn" data-gender="female">女性</button>
+        <button type="button" class="tab-btn" data-gender="all">すべて</button>
+        <button type="button" class="tab-btn" data-gender="favorite">★ お気に入り</button>
+      </nav>
+    </div>
+
+    <div class="topbar-right">
+      <div class="engine-switch" id="engineSwitch" role="group" aria-label="推論エンジン切替">
+        <button type="button" class="engine-btn active" data-engine="v5-small">
+          v5-Small <span class="engine-sub">PyTorch BF16</span>
+        </button>
+        <button type="button" class="engine-btn" data-engine="v4.1-sref">
+          v4.1-Sref <span class="engine-sub">speech.cpp</span>
+        </button>
+        <button type="button" class="engine-btn" data-engine="v5-sref">
+          v5-Sref <span class="engine-sub">speech.cpp</span>
+        </button>
+      </div>
+      <div class="status-pill" id="gpuStatusPill" title="GPU VRAM状態">VRAM: 取得中...</div>
+      <div class="status-pill" id="engineStatusPill" title="モデルロード状態">Model: 未ロード</div>
+      <button type="button" class="btn btn-ghost btn-sm" id="btnUnloadVram" title="ロード中のモデルを解放">VRAM解放</button>
+      <button type="button" class="btn btn-ghost btn-sm" id="btnOpenSettings" title="設定 (config.json)">⚙ 設定</button>
+    </div>
+  </header>
+
+  <main class="workspace" id="studioWorkspace">
+    <!-- 左ペイン：声づくりスタジオ -->
+    <section class="pane studio-pane">
+      <div class="pane-header">
+        <h2>声づくりスタジオ</h2>
+        <span class="badge" id="activeEngineBadge">v5-Small (BF16)</span>
+      </div>
+
+      <div id="engineErrorBanner" class="alert alert-error hidden"></div>
+
+      <!-- 枠1: Voice（声質枠） -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3>1. Voice（声質枠）</h3>
+            <p class="hint" id="voiceHint">性別タブと属性チップから Voice Caption の下書きを自動合成できます（直接編集も可能）。</p>
+          </div>
+          <span class="pill-tag" id="voiceTargetLabel">土台: 男性</span>
+        </div>
+
+        <div class="subtabs voice-mode-tabs" id="voiceInputModeTabs">
+          <button type="button" class="subtab active" data-voice-mode="standard" id="tabVoiceStandard">Voice Caption 指定</button>
+          <button type="button" class="subtab" data-voice-mode="ref_file" id="tabVoiceRefFile">ファイル参照（ボイスクローン / 話者読込）</button>
+        </div>
+
+        <!-- v5-Small Voice UI -->
+        <div id="v5VoicePanel">
+          <div class="caption-toolbar">
+            <span class="label-inline">属性チップ（クリックで選択・自動合成）</span>
+            <div class="toolbar-actions">
+              <button type="button" class="btn btn-ghost btn-xs" id="btnRebuildCaption">チップから再合成</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="btnClearChips">チップ解除</button>
+            </div>
+          </div>
+
+          <div class="chip-groups" id="v5ChipGroups">
+            <div class="chip-row">
+              <span class="chip-label">声の高さ</span>
+              <div class="chips" data-group="pitch" data-mode="single">
+                <button type="button" class="chip" data-text="低めの音域">低め</button>
+                <button type="button" class="chip" data-text="やや低めの音域">やや低め</button>
+                <button type="button" class="chip" data-text="中くらいの音域">普通</button>
+                <button type="button" class="chip" data-text="やや高めの音域">やや高め</button>
+                <button type="button" class="chip" data-text="高めの音域">高め</button>
+              </div>
+            </div>
+            <div class="chip-row">
+              <span class="chip-label">年齢感</span>
+              <div class="chips" data-group="age" data-mode="single">
+                <button type="button" class="chip" data-text="少年・少女のような若い">少年・少女</button>
+                <button type="button" class="chip" data-text="若い">若い</button>
+                <button type="button" class="chip" data-text="大人の">大人</button>
+                <button type="button" class="chip" data-text="落ち着いた年配の">年配</button>
+              </div>
+            </div>
+            <div class="chip-row">
+              <span class="chip-label">声質・響き</span>
+              <div class="chips" data-group="timbre" data-mode="multi">
+                <button type="button" class="chip" data-text="澄んだ">澄んだ</button>
+                <button type="button" class="chip" data-text="温かみのある">温かみ</button>
+                <button type="button" class="chip" data-text="柔らかい">柔らかい</button>
+                <button type="button" class="chip" data-text="滑らかな">滑らか</button>
+                <button type="button" class="chip" data-text="透明感のある">透明感</button>
+                <button type="button" class="chip" data-text="少しハスキーな">ハスキー</button>
+                <button type="button" class="chip" data-text="芯のある">芯がある</button>
+                <button type="button" class="chip" data-text="重厚な響きの">重厚</button>
+                <button type="button" class="chip" data-text="軽やかな">軽やか</button>
+              </div>
+            </div>
+            <div class="chip-row">
+              <span class="chip-label">雰囲気</span>
+              <div class="chips" data-group="vibe" data-mode="multi">
+                <button type="button" class="chip" data-text="親しみやすい">親しみやすい</button>
+                <button type="button" class="chip" data-text="知的な">知的</button>
+                <button type="button" class="chip" data-text="クールな">クール</button>
+                <button type="button" class="chip" data-text="優しい">優しい</button>
+                <button type="button" class="chip" data-text="華やかな">華やか</button>
+              </div>
+            </div>
+          </div>
+
+          <label class="field-label" for="voiceCaptionInput">Voice Caption</label>
+          <textarea id="voiceCaptionInput" rows="2" placeholder="例: 温かみのある響きと、滑らかで澄んだ低めの音域を持つ大人の男性の声。"></textarea>
+        </div>
+
+        <!-- v4.1-Sref Voice UI -->
+        <div id="srefVoicePanel" class="hidden">
+          <div class="subtabs" id="srefModeTabs">
+            <button type="button" class="subtab active" data-sref-mode="single">単一シード</button>
+            <button type="button" class="subtab" data-sref-mode="blend">シードブレンド</button>
+            <button type="button" class="subtab" data-sref-mode="gacha">連続ガチャ</button>
+          </div>
+
+          <!-- 単一シード -->
+          <div id="srefSinglePane" class="sref-subpane">
+            <div class="inline-grid">
+              <div>
+                <label class="field-label" for="srefSingleSeed">シード値（整数）</label>
+                <div class="input-with-btn">
+                  <input type="number" id="srefSingleSeed" value="12345" min="0" step="1" />
+                  <button type="button" class="btn btn-secondary btn-sm" id="btnRandomSeed">🎲 ランダム</button>
+                </div>
+              </div>
+              <div>
+                <label class="field-label" for="srefSingleTemp">Prior Temperature (?t= <span id="srefSingleTempVal">1.00</span>)</label>
+                <input type="range" id="srefSingleTemp" min="0.2" max="1.6" step="0.05" value="1.0" />
+              </div>
+            </div>
+          </div>
+
+          <!-- シードブレンド -->
+          <div id="srefBlendPane" class="sref-subpane hidden">
+            <div class="blend-list" id="blendRows"></div>
+            <div class="blend-actions">
+              <button type="button" class="btn btn-secondary btn-sm" id="btnAddBlendRow">＋ シード行を追加</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btnNormalizeBlend">重みを均等化</button>
+              <div class="temp-inline">
+                <label for="srefBlendTemp">?t=<span id="srefBlendTempVal">0.90</span></label>
+                <input type="range" id="srefBlendTemp" min="0.2" max="1.6" step="0.05" value="0.9" />
+              </div>
+            </div>
+          </div>
+
+          <!-- 連続ガチャ -->
+          <div id="srefGachaPane" class="sref-subpane hidden">
+            <div class="inline-grid gacha-controls">
+              <div>
+                <label class="field-label" for="gachaStartSeed">開始シード</label>
+                <input type="number" id="gachaStartSeed" value="100" min="0" step="1" />
+              </div>
+              <div>
+                <label class="field-label" for="gachaCount">生成数</label>
+                <input type="number" id="gachaCount" value="5" min="1" max="20" step="1" />
+              </div>
+              <div>
+                <label class="field-label" for="gachaMode">シード方式</label>
+                <select id="gachaMode">
+                  <option value="sequential">連番（+1ずつ）</option>
+                  <option value="random">ランダム</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="gachaTemp">?t=<span id="gachaTempVal">1.00</span></label>
+                <input type="range" id="gachaTemp" min="0.2" max="1.6" step="0.05" value="1.0" />
+              </div>
+            </div>
+            <div class="gacha-btn-row">
+              <button type="button" class="btn btn-primary" id="btnStartGacha">🎲 連続ガチャ生成を開始</button>
+              <button type="button" class="btn btn-danger hidden" id="btnStopGacha">■ 停止</button>
+              <span class="hint" id="gachaProgressText"></span>
+            </div>
+            <div id="gachaResults" class="gacha-results"></div>
+          </div>
+
+          <div class="sref-preview-box" id="srefPreviewBox">
+            <label class="field-label" for="srefFinalInput">送信される sref 指定文字列（直接編集可）</label>
+            <input type="text" id="srefFinalInput" value="sref:12345" placeholder="例: sref:256:0.5,4096:0.5?t=0.9" />
+            <p class="hint" id="srefCrossEngineNote">※ 同じシード番号でも v4.1-Sref と v5-Sref では別の声になります。</p>
+          </div>
+        </div>
+
+        <!-- ファイル参照（ボイスクローン / Speaker Inversion）UI -->
+        <div id="refFileVoicePanel" class="hidden">
+          <div id="refEngineNotice" class="ref-engine-notice"></div>
+
+          <div id="refDropzone" class="ref-dropzone" tabindex="0" role="button" aria-label="参照ファイルを選択またはドロップ">
+            <input type="file" id="refFileInput" accept=".wav,.safetensors" class="hidden" />
+            <div class="ref-dropzone-text">
+              <strong>.wav</strong> または <strong>.speaker.safetensors</strong> をここにドラッグ＆ドロップ
+            </div>
+            <div class="hint">※ どちらか1つを排他選択（新しいファイルを読み込むと上書きされます）</div>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnPickRefFile">ファイルを選択（.wav / .speaker.safetensors）</button>
+          </div>
+
+          <div id="refCompatWarning" class="alert alert-warn hidden">
+            <div class="ref-compat-row">
+              <span id="refCompatWarningText"></span>
+              <button type="button" class="btn btn-primary btn-xs" id="btnSwitchToV5FromRef">v5-Small に切り替える</button>
+            </div>
+          </div>
+
+          <div id="refLoadedCard" class="ref-loaded-card hidden">
+            <div class="ref-loaded-head">
+              <div>
+                <div class="ref-loaded-badges">
+                  <span class="tag-badge tag-engine" id="refKindBadge">WAV</span>
+                  <span class="tag-badge" id="refSourceBadge">アップロード</span>
+                </div>
+                <div class="ref-file-name" id="refFileName">-</div>
+                <div class="hint" id="refFileMeta">-</div>
+                <div id="refSilenceWarning" class="ref-silence-badge hidden"></div>
+              </div>
+              <button type="button" class="btn btn-ghost btn-xs" id="btnClearRefFile">✕ 参照をクリア</button>
+            </div>
+            <div id="refAudioPreviewWrap" class="hidden">
+              <label class="field-label">参照元WAV 試聴ミニプレイヤー</label>
+              <audio id="refAudioPreview" controls class="audio-player"></audio>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 枠2: Style（演技枠） -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3 id="styleHeading">2. Style（演技枠・Style Caption / instructions）</h3>
+            <p class="hint" id="styleHint">話し方・感情・テンポを指定します（空欄も可）。</p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-xs" id="btnClearStyle">クリア</button>
+        </div>
+
+        <div class="chips style-presets" id="stylePresets">
+          <button type="button" class="chip" data-style="落ち着いた丁寧な話し方。一定のペースで、明瞭に語る。">落ち着いた丁寧</button>
+          <button type="button" class="chip" data-style="明るく元気な話し方。テンポはやや速めで、はきはきと発音する。">明るく元気</button>
+          <button type="button" class="chip" data-style="優しく穏やかな語り口。少しゆっくりめで、安心感のあるトーン。">優しく穏やか</button>
+          <button type="button" class="chip" data-style="緊張感のある抑えた話し方。声をひそめて、ゆっくりと話す。">抑えた・緊張感</button>
+          <button type="button" class="chip" data-style="ニュース原稿を読み上げるような、明瞭で落ち着いたアナウンス口調。">ニュース・朗読</button>
+        </div>
+
+        <textarea id="styleCaptionInput" rows="2" placeholder="空欄のままでも生成できます（例: 落ち着いた丁寧な話し方。一定のペースで、明瞭に語る。）"></textarea>
+      </div>
+
+      <!-- テストセリフ＆生成 -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3>3. テストセリフ＆音声生成</h3>
+            <p class="hint">リファレンスWAV作成に使いやすい8〜12秒標準文や短文を選べます。</p>
+          </div>
+        </div>
+
+        <div class="preset-text-row" id="textPresets">
+          <button type="button" class="btn btn-ghost btn-xs preset-text-btn" data-text="本日はお越しいただき、誠にありがとうございます。季節の変わり目ですので、どうぞ体調にはお気をつけて、ゆっくりとお過ごしください。何かご不明な点がございましたら、いつでもお気軽にお声がけくださいね。">リファレンス標準（約10秒・丁寧）</button>
+          <button type="button" class="btn btn-ghost btn-xs preset-text-btn" data-text="静かな朝の光が窓から差し込み、街はゆっくりと目を覚まし始めます。いつもの道を歩きながら、今日の予定を思い浮かべる時間は、少しだけ心を落ち着かせてくれます。">リファレンス標準（約10秒・ナレーション）</button>
+          <button type="button" class="btn btn-ghost btn-xs preset-text-btn" data-text="こんにちは。最近ようやく少し涼しくなってきて、外を歩くのが気持ちいいですよね。もしお時間があれば、今度ゆっくりお茶でもしながらお話ししましょう。">リファレンス標準（約9秒・自然会話）</button>
+          <button type="button" class="btn btn-ghost btn-xs preset-text-btn" data-text="こんにちは、今日の天気はいかがですか？">短文テスト（約3秒）</button>
+        </div>
+
+        <div id="v5InlineTagRow" class="tag-helper-row">
+          <span class="label-inline">v5 タグ挿入:</span>
+          <button type="button" class="chip chip-tag" data-insert="[calm, matter-of-fact]">[calm, matter-of-fact]</button>
+          <button type="button" class="chip chip-tag" data-insert="[gentle, reassuring]">[gentle, reassuring]</button>
+          <button type="button" class="chip chip-tag" data-insert="[cheerful, animated]">[cheerful, animated]</button>
+          <button type="button" class="chip chip-tag" data-insert="[pause]">[pause]</button>
+          <button type="button" class="chip chip-tag" data-wrap="<whisper>|</whisper>">&lt;whisper&gt;...&lt;/whisper&gt;</button>
+        </div>
+
+        <textarea id="ttsTextInput" rows="3">本日はお越しいただき、誠にありがとうございます。季節の変わり目ですので、どうぞ体調にはお気をつけて、ゆっくりとお過ごしください。何かご不明な点がございましたら、いつでもお気軽にお声がけくださいね。</textarea>
+
+        <details class="advanced-box">
+          <summary>詳細パラメータ</summary>
+          <div class="advanced-grid">
+            <div>
+              <label class="field-label" for="paramSeed">生成シード（空欄=ランダム）</label>
+              <input type="number" id="paramSeed" placeholder="ランダム" />
+            </div>
+            <div>
+              <label class="field-label" for="paramSteps">Steps（標準: 40）</label>
+              <input type="number" id="paramSteps" value="40" min="4" max="100" />
+            </div>
+            <div>
+              <label class="field-label" for="paramDurationScale">話速倍率 (duration_scale)</label>
+              <input type="number" id="paramDurationScale" value="" placeholder="自動 (Sref:1.05 / v5:1.0)" min="0.5" max="2.0" step="0.01" />
+            </div>
+            <div>
+              <label class="field-label" for="paramCfgText">CFG Text</label>
+              <input type="number" id="paramCfgText" value="3.0" min="0" max="15" step="0.5" />
+            </div>
+            <div class="v5-only-param v5-caption-only-param">
+              <label class="field-label" for="paramCfgVoice">CFG Voice</label>
+              <input type="number" id="paramCfgVoice" value="3.0" min="0" max="15" step="0.5" />
+            </div>
+            <div class="ref-or-sref-param hidden">
+              <label class="field-label" for="paramCfgSpeaker">CFG Speaker</label>
+              <input type="number" id="paramCfgSpeaker" value="5.0" min="0" max="15" step="0.5" />
+            </div>
+            <div>
+              <label class="field-label" for="paramCfgStyle">CFG Style / Instructions</label>
+              <input type="number" id="paramCfgStyle" value="5.0" min="0" max="15" step="0.5" />
+            </div>
+            <div class="v5-tag-param">
+              <label class="field-label" for="paramCfgTag">CFG Tag</label>
+              <input type="number" id="paramCfgTag" value="2.0" min="0" max="15" step="0.5" />
+            </div>
+          </div>
+        </details>
+
+        <div class="generate-bar">
+          <button type="button" class="btn btn-primary btn-lg" id="btnGenerate">▶ 音声生成</button>
+          <span id="generateSpinner" class="spinner-text hidden">推論中...（初回はモデル読込に時間がかかります）</span>
+        </div>
+      </div>
+
+      <!-- 生成結果＆保存 -->
+      <div class="card hidden" id="resultCard">
+        <div class="card-header">
+          <div>
+            <h3>試聴＆リファレンスWAV保存</h3>
+            <p class="hint" id="resultMeta"></p>
+          </div>
+          <a id="resultDownloadLink" class="btn btn-secondary btn-sm" download>⬇ WAVダウンロード</a>
+        </div>
+
+        <audio id="resultAudio" controls class="audio-player"></audio>
+
+        <form id="saveLibraryForm" class="save-form">
+          <div class="save-grid">
+            <div>
+              <label class="field-label" for="saveName">声の名前（日本語OK）</label>
+              <input type="text" id="saveName" required placeholder="例: 落ち着いた男性ナレーター" />
+            </div>
+            <div>
+              <label class="field-label" for="saveGender">性別タグ（保存先フォルダ）</label>
+              <select id="saveGender">
+                <option value="male">男性 (library/male/)</option>
+                <option value="female">女性 (library/female/)</option>
+                <option value="other">その他 (library/other/)</option>
+              </select>
+            </div>
+            <div class="fav-check">
+              <label class="checkbox-label">
+                <input type="checkbox" id="saveFavorite" />
+                <span>★ お気に入り</span>
+              </label>
+            </div>
+          </div>
+          <div>
+            <label class="field-label" for="saveMemo">メモ</label>
+            <input type="text" id="saveMemo" placeholder="用途・声の特徴・調整メモなど" />
+          </div>
+          <div class="save-actions">
+            <button type="submit" class="btn btn-success">💾 ライブラリにWAV＋JSON保存</button>
+            <span id="saveFeedback" class="hint"></span>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- 右ペイン：声ライブラリ（カタログ） -->
+    <section class="pane library-pane">
+      <div class="pane-header">
+        <h2>声ライブラリ（カタログ）</h2>
+        <span class="badge" id="libraryCountBadge">0 件</span>
+      </div>
+
+      <div class="library-toolbar">
+        <input type="search" id="librarySearchInput" placeholder="名前・メモ・キャプション・srefで検索..." />
+        <button type="button" class="btn btn-ghost btn-sm" id="btnRefreshLibrary">↻ 更新</button>
+      </div>
+
+      <div id="libraryList" class="library-list"></div>
+    </section>
+  </main>
+
+  <!-- バッチ生成（オーディオブック）ワークスペース -->
+  <main class="batch-workspace hidden" id="batchWorkspace">
+    <div id="batchErrorBanner" class="alert alert-error hidden"></div>
+    <div id="batchInfoBanner" class="alert alert-info hidden"></div>
+
+    <!-- 1. プロジェクト読込エリア -->
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h3>1. プロジェクト読込（characters.json / lines.json）</h3>
+          <p class="hint">元の JSON ファイルは上書きせず、キャスティング設定は <code>koe_seed_cast.json</code> に非破壊保存されます。</p>
+        </div>
+        <span class="badge" id="batchProjectBadge">未読込</span>
+      </div>
+
+      <div class="batch-load-row">
+        <input type="text" id="batchProjectPathInput" placeholder="例: examples\sample_project" />
+        <button type="button" class="btn btn-secondary" id="btnBatchBrowseFolder" title="Windowsのフォルダ選択ダイアログを開く">📁 参照</button>
+        <button type="button" class="btn btn-primary" id="btnBatchLoadProject">📂 読込</button>
+        <button type="button" class="btn btn-ghost" id="btnBatchRefreshProject" disabled>↻ 再スキャン</button>
+      </div>
+
+      <div class="batch-recent-row" id="batchRecentRow">
+        <label class="label-inline" for="batchRecentSelect">最近のプロジェクト:</label>
+        <select id="batchRecentSelect">
+          <option value="">（履歴から選択）</option>
+        </select>
+        <div id="batchRecentChips" class="chips"></div>
+      </div>
+
+      <div id="batchStatsBar" class="batch-stats-grid hidden">
+        <div class="stat-box">
+          <span class="stat-label">総行数</span>
+          <strong class="stat-value" id="statTotalLines">0</strong>
+        </div>
+        <div class="stat-box">
+          <span class="stat-label">総キャラ数</span>
+          <strong class="stat-value" id="statTotalChars">0</strong>
+        </div>
+        <div class="stat-box">
+          <span class="stat-label">声割当済キャラ</span>
+          <strong class="stat-value" id="statAssignedChars">0</strong>
+        </div>
+        <div class="stat-box">
+          <span class="stat-label">生成済み WAV</span>
+          <strong class="stat-value" id="statGeneratedLines">0 (0%)</strong>
+        </div>
+        <div class="stat-box">
+          <span class="stat-label">章 (source_file)</span>
+          <strong class="stat-value" id="statSourceFiles">-</strong>
+        </div>
+        <div class="stat-box">
+          <span class="stat-label">失敗行エラー</span>
+          <strong class="stat-value" id="statErrorCount">0</strong>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. キャスティング一覧 -->
+    <section class="card hidden" id="batchCastSection">
+      <div class="card-header">
+        <div>
+          <h3>2. キャスティング一覧（キャラ別の声割り当て）</h3>
+          <p class="hint"><code>narrator</code>・地の文担当を最上部に固定し、以降は登場行数の多い順に表示します。全行は <code>speaker_id</code> 単位で解決されます。</p>
+        </div>
+        <div class="batch-save-controls">
+          <span class="hint" id="batchCastSaveStatus">未変更</span>
+          <button type="button" class="btn btn-success btn-sm" id="btnBatchSaveCast">💾 キャスティング保存</button>
+        </div>
+      </div>
+
+      <div class="batch-cast-toolbar">
+        <input type="search" id="batchCharSearchInput" placeholder="キャラ名・ID・別名・casting_hint で検索..." />
+        <div class="batch-filter-pills" id="batchCharFilterTabs">
+          <button type="button" class="subtab active" data-char-filter="all">すべて</button>
+          <button type="button" class="subtab" data-char-filter="unassigned">未割当のみ</button>
+          <button type="button" class="subtab" data-char-filter="assigned">割当済</button>
+          <button type="button" class="subtab" data-char-filter="major">主要キャラ (6行以上)</button>
+          <button type="button" class="subtab" data-char-filter="mob">モブ (5行以下)</button>
+        </div>
+      </div>
+
+      <div class="batch-cast-bulkbar">
+        <div class="bulk-left">
+          <button type="button" class="btn btn-ghost btn-xs" id="btnBatchSelectVisibleChars">表示中をチェック</button>
+          <button type="button" class="btn btn-ghost btn-xs" id="btnBatchClearSelectedChars">チェック解除</button>
+          <span class="hint" id="batchSelectedCharsSummary">選択中: 0キャラ</span>
+        </div>
+        <div class="bulk-right">
+          <div class="bulk-inline-group">
+            <select id="batchBulkEngineScope" class="bulk-select" title="一括変更の対象範囲">
+              <option value="visible">表示中キャラ</option>
+              <option value="all">全キャラ</option>
+              <option value="unassigned">未割当のみ</option>
+            </select>
+            <select id="batchBulkEngineTarget" class="bulk-select" title="変更先のエンジン">
+              <option value="v5-sref">v5-Sref</option>
+              <option value="v4.1-sref">v4.1-Sref</option>
+            </select>
+            <button type="button" class="btn btn-secondary btn-xs" id="btnBatchApplyBulkEngine">エンジン一括変更</button>
+          </div>
+          <div class="bulk-inline-group">
+            <select id="batchRandomSrefEngine" class="bulk-select" title="ランダムSref割当のエンジン">
+              <option value="v4.1-sref">v4.1-Sref</option>
+              <option value="v5-sref">v5-Sref</option>
+            </select>
+            <button type="button" class="btn btn-secondary btn-xs" id="btnBatchAssignRandomMobs">🎲 未割当モブ(5行以下)にランダムSref割当</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="btnBatchAssignRandomAll">🎲 全未割当にランダムSref割当</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="sref-preprocess-bar" id="batchSrefPreprocessBar">
+        <span class="label-inline">v4.1-Sref 前処理（試聴・バッチ共通 / v5-Srefは文分割OFF既定）:</span>
+        <label class="checkbox-label">
+          <input type="checkbox" id="batchSrefStripBrackets" checked />
+          <span>外側の「」等を除去</span>
+        </label>
+        <label class="checkbox-label">
+          <input type="checkbox" id="batchSrefAutoCleanRef" checked />
+          <span>参照WAV無音を自動クリーン化</span>
+        </label>
+        <label class="checkbox-label">
+          <input type="checkbox" id="batchSrefClientSplit" checked />
+          <span>句点等で文分割して推論</span>
+        </label>
+        <label class="inline-num-label">
+          <span>文間無音(秒):</span>
+          <input type="number" id="batchSrefSentencePause" min="0" max="2.0" step="0.05" value="0.30" />
+        </label>
+        <label class="checkbox-label" title="保険オプション：語尾の抑揚が変わる可能性があるためデフォルトOFF">
+          <input type="checkbox" id="batchSrefStripPeriod" />
+          <span>文末「。」を除去（保険）</span>
+        </label>
+        <label class="checkbox-label" title="v5-Srefでスコープタグを含まない2文以上を文分割して語尾切れを予防">
+          <input type="checkbox" id="batchV5AutoSplitMulti" checked />
+          <span>v5-Sref 複文自動分割</span>
+        </label>
+        <label class="checkbox-label" title="生成WAVの末尾50ms断絶を検知した場合、別シード／文分割で最大2回自動リトライ">
+          <input type="checkbox" id="batchTailGuard" checked />
+          <span>語尾切れ自動リトライ</span>
+        </label>
+        <label class="inline-num-label" title="未指定時の既定 duration_scale（推奨 1.05）">
+          <span>既定倍率:</span>
+          <input type="number" id="batchDefaultDurScale" min="1.00" max="1.15" step="0.01" value="1.05" />
+        </label>
+      </div>
+
+      <div id="batchCharacterList" class="batch-char-list"></div>
+    </section>
+
+    <!-- 3. バッチ生成 & 4. WAV結合（2カラム） -->
+    <div class="batch-bottom-grid hidden" id="batchActionSection">
+      <!-- 3. バッチ生成コントロール -->
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h3>3. バッチ生成コントロール</h3>
+            <p class="hint"><code>v4.1-Sref</code> → <code>v5-Sref</code> → <code>v5-Small</code> グループの順に推論し、モデル切替を最小化します。</p>
+          </div>
+          <span class="badge" id="batchJobStatusBadge">待機中</span>
+        </div>
+
+        <div class="batch-mode-group">
+          <label class="radio-pill">
+            <input type="radio" name="batchTargetMode" value="range" checked />
+            <span>範囲指定生成</span>
+          </label>
+          <label class="radio-pill">
+            <input type="radio" name="batchTargetMode" value="characters" />
+            <span>キャラ別生成（チェックしたキャラ）</span>
+          </label>
+          <label class="radio-pill">
+            <input type="radio" name="batchTargetMode" value="all" />
+            <span>全行生成</span>
+          </label>
+        </div>
+
+        <div class="inline-grid" id="batchRangeInputs">
+          <div>
+            <label class="field-label" for="batchStartLine">開始行（1〜）</label>
+            <input type="number" id="batchStartLine" min="1" value="1" />
+          </div>
+          <div>
+            <label class="field-label" for="batchEndLine">終了行</label>
+            <input type="number" id="batchEndLine" min="1" value="300" />
+          </div>
+        </div>
+
+        <div class="batch-options-col">
+          <label class="checkbox-label">
+            <input type="checkbox" id="batchSkipExisting" checked />
+            <span>生成済みの <code>{line_id}.wav</code> をスキップする（レジューム対応）</span>
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="batchOverwriteExisting" />
+            <span>選択範囲・選択キャラを上書き再生成する</span>
+          </label>
+        </div>
+
+        <div class="batch-job-actions">
+          <button type="button" class="btn btn-primary btn-lg" id="btnBatchStartJob">▶ バッチ生成を開始</button>
+          <button type="button" class="btn btn-danger hidden" id="btnBatchCancelJob">■ 停止（キャンセル）</button>
+          <button type="button" class="btn btn-secondary hidden" id="btnBatchRetryErrors">↻ 失敗行のみ再試行 (<span id="batchRetryCount">0</span>)</button>
+        </div>
+
+        <div class="batch-progress-box">
+          <div class="progress-bar-track">
+            <div class="progress-bar-fill" id="batchProgressBar" style="width: 0%"></div>
+          </div>
+          <div class="progress-meta-row">
+            <strong id="batchProgressCount">0 / 0</strong>
+            <span id="batchProgressElapsed">経過: 0.0s</span>
+          </div>
+          <div class="hint" id="batchProgressDetail">待機中です。</div>
+          <div class="hint" id="batchProgressSubStats"></div>
+        </div>
+
+        <details id="batchErrorDetails" class="advanced-box hidden">
+          <summary>エラーログ（batch_errors.json）</summary>
+          <div id="batchErrorList" class="batch-error-list"></div>
+        </details>
+
+        <details id="batchWarningDetails" class="advanced-box hidden">
+          <summary>語尾切れ注意ログ（batch_warnings.json）</summary>
+          <div id="batchWarningList" class="batch-error-list"></div>
+        </details>
+      </section>
+
+      <!-- 4. WAV / M4A 結合エリア -->
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h3>4. WAV / M4A 結合出力</h3>
+            <p class="hint"><code>lines.json</code> の配列順に結合します（個別 <code>lines/*.wav</code> は保持）。結合時にキャラ別の再生速度倍率を適用します。</p>
+          </div>
+          <span class="pill-tag" id="batchFfmpegBadge">ffmpeg 確認中</span>
+        </div>
+
+        <div class="batch-mode-group">
+          <label class="radio-pill">
+            <input type="radio" name="mergeScope" value="all" checked />
+            <span>全生成済み行</span>
+          </label>
+          <label class="radio-pill">
+            <input type="radio" name="mergeScope" value="range" />
+            <span>行範囲指定</span>
+          </label>
+        </div>
+
+        <div class="inline-grid hidden" id="mergeRangeInputs">
+          <div>
+            <label class="field-label" for="mergeStartLine">開始行</label>
+            <input type="number" id="mergeStartLine" min="1" value="1" />
+          </div>
+          <div>
+            <label class="field-label" for="mergeEndLine">終了行</label>
+            <input type="number" id="mergeEndLine" min="1" value="300" />
+          </div>
+        </div>
+
+        <div class="inline-grid">
+          <div>
+            <label class="field-label" for="mergeSilenceSec">行間の無音時間（秒）</label>
+            <input type="number" id="mergeSilenceSec" min="0" max="10" step="0.05" value="0.35" />
+          </div>
+          <div>
+            <label class="field-label" for="mergeOutputFormat">出力形式</label>
+            <select id="mergeOutputFormat">
+              <option value="wav">WAV（3.8GB超 自動連番分割）</option>
+              <option value="m4a">M4A（AAC / ffmpeg）</option>
+              <option value="both">WAV ＋ M4A 両方</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="mergeFilenamePrefix">ファイル名プレフィックス</label>
+            <input type="text" id="mergeFilenamePrefix" value="merged" />
+          </div>
+        </div>
+
+        <div class="batch-options-col">
+          <label class="checkbox-label">
+            <input type="checkbox" id="mergeSplitBySourceFile" />
+            <span id="mergeSplitBySourceFileLabel">章ごと（<code>source_file</code> 単位）にファイルを分けて出力する</span>
+          </label>
+        </div>
+
+        <div class="batch-job-actions">
+          <button type="button" class="btn btn-success btn-lg" id="btnBatchMerge">🔗 音声を結合して出力</button>
+          <span class="hint" id="batchMergeStatus"></span>
+        </div>
+
+        <div id="batchMergedList" class="batch-merged-list"></div>
+      </section>
+    </div>
+  </main>
+
+  <!-- VRAM競合確認モーダル -->
+  <div id="vramConflictModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="vramModalTitle">
+    <div class="modal">
+      <h3 id="vramModalTitle">VRAM競合プロセスの検知</h3>
+      <p id="vramModalMessage"></p>
+      <ul id="vramModalProcList" class="proc-list"></ul>
+
+      <div class="modal-actions">
+        <button type="button" class="btn btn-danger" id="btnVramKillAndRun">はい（終了して生成）</button>
+        <button type="button" class="btn btn-secondary" id="btnVramIgnoreAndRun">いいえ（そのまま生成）</button>
+        <button type="button" class="btn btn-ghost" id="btnVramCancel">キャンセル</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 設定モーダル -->
+  <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3 id="settingsModalTitle">設定（config.json）</h3>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCloseSettings">✕</button>
+      </div>
+
+      <div class="settings-section">
+        <h4>VRAM競合チェック監視対象プロセス名（vram_conflict_processes）</h4>
+        <p class="hint">音声生成（通常・連続ガチャ）の直前に起動チェックするプロセス名です。</p>
+        <div class="monitored-chips" id="monitoredProcessList"></div>
+        <div class="input-with-btn">
+          <input type="text" id="newMonitoredProcess" placeholder="例: audio-server.exe" />
+          <button type="button" class="btn btn-secondary btn-sm" id="btnAddMonitoredProcess">追加</button>
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <div class="section-row">
+          <h4>現在 GPU (VRAM) を使用しているプロセス一覧</h4>
+          <button type="button" class="btn btn-ghost btn-xs" id="btnRefreshGpuProcs">↻ 再取得</button>
+        </div>
+        <div id="gpuProcessList" class="gpu-proc-table"></div>
+      </div>
+
+      <div class="settings-section inline-grid">
+        <div>
+          <label class="checkbox-label">
+            <input type="checkbox" id="cfgAutoUnload" />
+            <span>エンジン切替時に旧モデルのVRAMを自動解放する</span>
+          </label>
+        </div>
+        <div>
+          <label class="field-label" for="cfgWaitSec">プロセス終了後のVRAM解放待機（秒）</label>
+          <input type="number" id="cfgWaitSec" min="0.5" max="5.0" step="0.1" value="0.8" />
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <h4>v4.1-Sref（speech.cpp）前処理・ハルシネーション対策</h4>
+        <div class="stack-form">
+          <label class="checkbox-label">
+            <input type="checkbox" id="cfgSrefStripBrackets" checked />
+            <span>推論直前に外側の括弧（「...」「『...』」等）を除去する（元JSONは非破壊）</span>
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="cfgSrefAutoCleanRef" checked />
+            <span>参照WAVの先頭/末尾無音トリム＆長い中無音（0.5s以上）を自動圧縮して登録する（元WAVは非破壊）</span>
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="cfgSrefClientSplit" checked />
+            <span>句点（。！？）で文分割して個別推論し、自然な文間無音で結合する</span>
+          </label>
+          <div class="inline-grid">
+            <div>
+              <label class="field-label" for="cfgSrefSentencePause">文間無音時間（秒）</label>
+              <input type="number" id="cfgSrefSentencePause" min="0.0" max="2.0" step="0.05" value="0.30" />
+            </div>
+            <div style="align-self:end; padding-bottom:6px;">
+              <label class="checkbox-label">
+                <input type="checkbox" id="cfgSrefStripPeriod" />
+                <span>【保険・既定OFF】文末の「。」を除去して推論する</span>
+              </label>
+            </div>
+          </div>
+          <div class="inline-grid">
+            <div>
+              <label class="field-label" for="cfgSrefDefaultDurScale">既定 duration_scale（語尾切れ対策: 1.00〜1.15）</label>
+              <input type="number" id="cfgSrefDefaultDurScale" min="1.00" max="1.15" step="0.01" value="1.05" />
+            </div>
+            <div style="align-self:end; padding-bottom:6px;">
+              <label class="checkbox-label">
+                <input type="checkbox" id="cfgSrefTailGuard" checked />
+                <span>末尾断絶検知で自動リトライ（最大2回・ベスト採用）</span>
+              </label>
+            </div>
+          </div>
+          <label class="checkbox-label">
+            <input type="checkbox" id="cfgSrefKeepTail" />
+            <span>【詳細・既定OFF】TailCut 無効化（keep_tail=true）</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <h4>v5-Sref（speech.cpp 0.15.1）前処理・語尾切れ対策</h4>
+        <div class="stack-form">
+          <label class="checkbox-label">
+            <input type="checkbox" id="cfgV5SrefStripBrackets" checked />
+            <span>推論直前に外側の括弧（「...」「『...』」等）を除去する（元JSONは非破壊）</span>
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="cfgV5SrefAutoCleanRef" checked />
+            <span>参照WAVの先頭/末尾無音トリム＆長い中無音（0.5s以上）を自動圧縮して登録する（元WAVは非破壊）</span>
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="cfgV5SrefAutoSplitMulti" checked />
+            <span>スコープタグなしの2文以上を自動文分割する（語尾切れ対策・既定ON）</span>
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="cfgV5SrefClientSplit" />
+            <span>【詳細・既定OFF】すべての句点（。！？）で強制クライアント文分割する</span>
+          </label>
+          <div class="inline-grid">
+            <div>
+              <label class="field-label" for="cfgV5SrefDefaultDurScale">既定 duration_scale（語尾切れ対策: 1.00〜1.15）</label>
+              <input type="number" id="cfgV5SrefDefaultDurScale" min="1.00" max="1.15" step="0.01" value="1.05" />
+            </div>
+            <div style="align-self:end; padding-bottom:6px;">
+              <label class="checkbox-label">
+                <input type="checkbox" id="cfgV5SrefTailGuard" checked />
+                <span>末尾断絶検知で自動リトライ（最大2回・ベスト採用）</span>
+              </label>
+            </div>
+          </div>
+          <label class="checkbox-label">
+            <input type="checkbox" id="cfgV5SrefKeepTail" />
+            <span>【詳細・既定OFF】TailCut 無効化（keep_tail=true）</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="modal-actions">
+        <span id="settingsFeedback" class="hint"></span>
+        <button type="button" class="btn btn-primary" id="btnSaveSettings">設定を保存</button>
+        <button type="button" class="btn btn-ghost" id="btnCancelSettings">閉じる</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ライブラリ編集モーダル -->
+  <div id="editModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>ライブラリ項目の編集</h3>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCloseEdit">✕</button>
+      </div>
+      <input type="hidden" id="editItemId" />
+      <div class="stack-form">
+        <div>
+          <label class="field-label" for="editName">名前</label>
+          <input type="text" id="editName" />
+        </div>
+        <div>
+          <label class="field-label" for="editGender">性別タグ</label>
+          <select id="editGender">
+            <option value="male">男性</option>
+            <option value="female">女性</option>
+            <option value="other">その他</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label" for="editMemo">メモ</label>
+          <textarea id="editMemo" rows="2"></textarea>
+        </div>
+      </div>
+
+      <div class="modal-actions">
+        <button type="button" class="btn btn-primary" id="btnSaveEdit">保存</button>
+        <button type="button" class="btn btn-ghost" id="btnCancelEdit">キャンセル</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- バッチ試聴 Sref キープモーダル -->
+  <div id="batchKeepModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="batchKeepModalTitle">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="batchKeepModalTitle">📌 この声をライブラリへキープ</h3>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCloseBatchKeep">✕</button>
+      </div>
+      <div id="batchKeepTargetBadge" class="keep-target-summary"></div>
+      <p id="batchKeepHint" class="hint"></p>
+      <div id="batchKeepAudioWrap" class="hidden">
+        <audio controls id="batchKeepAudio" class="audio-player"></audio>
+      </div>
+      <form id="batchKeepForm" class="stack-form">
+        <div>
+          <label class="field-label" for="batchKeepName">メモ / 表示名 <span style="color:var(--danger)">*</span></label>
+          <input type="text" id="batchKeepName" required placeholder="例: 渋めのオジサン / ちょっと生意気な少年 / 落ち着いたお姉さん" />
+        </div>
+        <div>
+          <label class="field-label">性別カテゴリ</label>
+          <div class="keep-gender-group">
+            <label class="radio-pill">
+              <input type="radio" name="batchKeepGender" value="female" />
+              <span>女性</span>
+            </label>
+            <label class="radio-pill">
+              <input type="radio" name="batchKeepGender" value="male" />
+              <span>男性</span>
+            </label>
+            <label class="radio-pill">
+              <input type="radio" name="batchKeepGender" value="other" checked />
+              <span>その他</span>
+            </label>
+          </div>
+        </div>
+        <div>
+          <label class="field-label" for="batchKeepMemo">補足メモ（任意）</label>
+          <textarea id="batchKeepMemo" rows="2" placeholder="演技の特徴や使えそうなキャラなど（空欄可）"></textarea>
+        </div>
+        <label class="checkbox-label">
+          <input type="checkbox" id="batchKeepFavorite" />
+          <span>★ お気に入りとして保存</span>
+        </label>
+        <div id="batchKeepFeedback" class="hint"></div>
+        <div class="modal-actions">
+          <button type="submit" class="btn btn-primary" id="btnBatchKeepSave">📌 ライブラリへキープ</button>
+          <button type="button" class="btn btn-ghost" id="btnBatchKeepCancel">キャンセル</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+  <script src="/batch.js"></script>
+</body>
+</html>

@@ -1,0 +1,45 @@
+{
+  "project_id": "sample_project",
+  "lines": [
+    {
+      "line_id": "L0001",
+      "speaker_id": "narrator",
+      "speaker_name": "ナレーター",
+      "type": "narration",
+      "source_file": "01_morning.txt",
+      "text": "朝霧が少しずつ晴れ、商店街の看板が朝日に照らされ始めた。"
+    },
+    {
+      "line_id": "L0002",
+      "speaker_id": "haruka",
+      "speaker_name": "ハルカ",
+      "type": "dialogue",
+      "source_file": "01_morning.txt",
+      "text": "「おはよう、レン！今日は思っていたより涼しいね。」"
+    },
+    {
+      "line_id": "L0003",
+      "speaker_id": "ren",
+      "speaker_name": "レン",
+      "type": "dialogue",
+      "source_file": "01_morning.txt",
+      "text": "「ああ、これなら駅まで歩いても気持ちよさそうだ。」"
+    },
+    {
+      "line_id": "L0004",
+      "speaker_id": "narrator",
+      "speaker_name": "ナレーター",
+      "type": "narration",
+      "source_file": "02_station.txt",
+      "text": "二人は改札の前で時計を見上げ、発車時刻まであと五分あることを確かめた。"
+    },
+    {
+      "line_id": "L0005",
+      "speaker_id": "haruka",
+      "speaker_name": "ハルカ",
+      "type": "dialogue",
+      "source_file": "02_station.txt",
+      "text": "「ちょうどいい時間だね。ホームへ向かおう！」"
+    }
+  ]
+}
