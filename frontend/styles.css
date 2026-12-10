@@ -1429,6 +1429,12 @@ textarea:focus {
   font-size: 0.82rem;
 }
 
+.inline-num-label select {
+  width: auto;
+  padding: 4px 8px;
+  font-size: 0.82rem;
+}
+
 .char-btn-keep {
   border-color: #cbd5e1;
   background: #ffffff;

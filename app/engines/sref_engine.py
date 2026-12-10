@@ -29,6 +29,7 @@ from ..sref_preprocess import (
     inspect_tail_cutoff,
     join_sentence_wavs,
     split_japanese_sentences,
+    split_long_japanese_text,
     strip_outer_brackets,
     strip_trailing_japanese_period,
 )
@@ -538,17 +539,51 @@ class SrefEngine:
         if not proc_text:
             proc_text = text
 
+        p = req.params or {}
         split_candidates = split_japanese_sentences(proc_text) or [proc_text]
         scope_tagged = has_scope_tags(proc_text)
-        auto_split_multi = bool(
-            self._is_v5
-            and getattr(ecfg, "auto_split_multi_sentence", True)
-            and not ecfg.client_sentence_split
-            and len(split_candidates) >= 2
-            and not scope_tagged
-        )
-        use_split = bool(ecfg.client_sentence_split or auto_split_multi)
-        initial_pieces = list(split_candidates) if use_split else [proc_text]
+        long_dialogue_split = False
+        effective_split_mode = "off"
+
+        if self._is_v5:
+            auto_split_multi = bool(
+                getattr(ecfg, "auto_split_multi_sentence", True)
+                and not ecfg.client_sentence_split
+                and len(split_candidates) >= 2
+                and not scope_tagged
+            )
+            use_split = bool(ecfg.client_sentence_split or auto_split_multi)
+            initial_pieces = list(split_candidates) if use_split else [proc_text]
+        else:
+            auto_split_multi = False
+            req_split_mode = p.get("split_mode")
+            if req_split_mode in ("off", "sentence", "long_110"):
+                effective_split_mode = str(req_split_mode)
+            elif "client_sentence_split" in p and p.get("client_sentence_split") is not None:
+                effective_split_mode = "sentence" if bool(p.get("client_sentence_split")) else "off"
+            else:
+                cfg_mode = getattr(ecfg, "split_mode", None)
+                if cfg_mode in ("off", "sentence", "long_110"):
+                    effective_split_mode = str(cfg_mode)
+                else:
+                    effective_split_mode = "sentence" if bool(ecfg.client_sentence_split) else "off"
+
+            if effective_split_mode == "sentence":
+                initial_pieces = list(split_candidates)
+                use_split = True
+            elif effective_split_mode == "long_110":
+                long_pieces, long_dialogue_split = split_long_japanese_text(
+                    proc_text,
+                    line_type=req.line_type,
+                    max_chars=110,
+                    dialogue_emergency_chars=120,
+                )
+                initial_pieces = long_pieces or [proc_text]
+                use_split = len(initial_pieces) > 1
+            else:
+                initial_pieces = [proc_text]
+                use_split = False
+
         split_candidates_proc = list(split_candidates)
 
         if ecfg.strip_trailing_period:
@@ -556,7 +591,6 @@ class SrefEngine:
             split_candidates_proc = [strip_trailing_japanese_period(s) for s in split_candidates_proc]
 
         instructions = (req.style_caption or "").strip() or None
-        p = req.params or {}
 
         base_payload: dict[str, Any] = {
             "input": initial_pieces[0],
@@ -683,6 +717,11 @@ class SrefEngine:
                 not use_split
                 and len(split_candidates_proc) >= 2
                 and not scope_tagged
+                and not (
+                    not self._is_v5
+                    and effective_split_mode == "long_110"
+                    and str(req.line_type or "").strip().lower() == "dialogue"
+                )
             )
             r2_pieces = split_candidates_proc if can_split_fallback else initial_pieces
             r2_strategy = "split_fallback" if can_split_fallback else "new_seed_2"
@@ -718,6 +757,11 @@ class SrefEngine:
         used_params["auto_clean_ref_wav"] = bool(ecfg.auto_clean_ref_wav)
         used_params["sentence_count"] = best["sentence_count"]
         used_params["auto_split_applied"] = bool(auto_split_multi)
+        if not self._is_v5:
+            used_params["split_mode"] = effective_split_mode
+            used_params["long_dialogue_split"] = bool(long_dialogue_split)
+            if long_dialogue_split:
+                used_params["long_dialogue_char_count"] = len(proc_text)
         if best["sentence_count"] > 1:
             used_params["sentence_pause_sec"] = float(ecfg.sentence_pause_sec)
         used_params["tail_guard_enabled"] = guard_enabled

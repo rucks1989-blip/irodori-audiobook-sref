@@ -134,6 +134,7 @@ class BatchPreviewLineBody(BaseModel):
     cast: dict[str, Any]
     text: str
     line_id: str | None = None
+    line_type: str | None = None
 
 
 class BatchJobStartBody(BaseModel):
@@ -494,6 +495,7 @@ def api_batch_capabilities() -> dict[str, Any]:
         "sref_settings": {
             "strip_outer_brackets": cfg.sref.strip_outer_brackets,
             "auto_clean_ref_wav": cfg.sref.auto_clean_ref_wav,
+            "split_mode": cfg.sref.split_mode,
             "client_sentence_split": cfg.sref.client_sentence_split,
             "sentence_pause_sec": cfg.sref.sentence_pause_sec,
             "strip_trailing_period": cfg.sref.strip_trailing_period,
@@ -596,6 +598,7 @@ async def api_batch_preview_line(body: BatchPreviewLineBody) -> dict[str, Any]:
             text=body.text,
             project_dir=project_dir,
             output_path=None,
+            line_type=body.line_type,
         )
         res = await asyncio.to_thread(engine_manager.generate, req)
         return {

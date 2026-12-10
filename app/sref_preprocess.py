@@ -111,6 +111,73 @@ def strip_trailing_japanese_period(text: str) -> str:
     return stripped if stripped else cur
 
 
+_LONG_SENTENCE_ENDERS = frozenset("。！？｡")
+_LONG_CLAUSE_ENDERS = frozenset("、，")
+_LONG_CLOSING_ATTACH = frozenset("」』）】")
+
+
+def _split_by_max_chars(text: str, max_chars: int) -> list[str]:
+    limit = max(1, int(max_chars))
+    remaining = (text or "").strip()
+    if not remaining:
+        return []
+    chunks: list[str] = []
+    while len(remaining) > limit:
+        window = remaining[:limit]
+        cut = -1
+        for idx in range(len(window) - 1, -1, -1):
+            if window[idx] in _LONG_SENTENCE_ENDERS:
+                cut = idx + 1
+                while (
+                    cut < limit
+                    and cut < len(remaining)
+                    and remaining[cut] in _LONG_CLOSING_ATTACH
+                ):
+                    cut += 1
+                break
+        if cut <= 0:
+            for idx in range(len(window) - 1, -1, -1):
+                if window[idx] in _LONG_CLAUSE_ENDERS:
+                    cut = idx + 1
+                    break
+        if cut <= 0:
+            cut = limit
+
+        piece = remaining[:cut].strip()
+        if piece:
+            chunks.append(piece)
+        remaining = remaining[cut:].lstrip()
+
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
+def split_long_japanese_text(
+    text: str,
+    *,
+    line_type: str | None = None,
+    max_chars: int = 110,
+    dialogue_emergency_chars: int = 120,
+) -> tuple[list[str], bool]:
+    """Split text using the 110-char rule (narration/unspecified <=110, dialogue <=120 unless emergency)."""
+    clean = (text or "").strip()
+    if not clean:
+        return [], False
+
+    is_dialogue = str(line_type or "").strip().lower() == "dialogue"
+    if is_dialogue:
+        if len(clean) <= int(dialogue_emergency_chars):
+            return [clean], False
+        chunks = _split_by_max_chars(clean, max_chars)
+        return chunks, len(chunks) > 1
+
+    if len(clean) <= int(max_chars):
+        return [clean], False
+    chunks = _split_by_max_chars(clean, max_chars)
+    return (chunks if chunks else [clean]), False
+
+
 _SCOPE_TAG_RE = re.compile(r"</?[A-Za-z][^>]*>")
 
 

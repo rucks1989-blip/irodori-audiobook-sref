@@ -190,11 +190,18 @@ class BatchJobManager:
                 continue
 
             assert cast_entry is not None
+            raw_type = str(line.get("type") or "").strip().lower()
+            line_type = (
+                raw_type
+                if raw_type in ("narration", "dialogue")
+                else ("narration" if sid == "narrator" else "dialogue")
+            )
             task = {
                 "line_index": idx + 1,
                 "line_id": lid,
                 "speaker_id": sid,
                 "speaker_name": sname,
+                "line_type": line_type,
                 "text": text,
                 "engine": cast_entry["engine"],
                 "cast": cast_entry,
@@ -332,14 +339,25 @@ class BatchJobManager:
                         text=task["text"],
                         project_dir=project_dir,
                         output_path=str(task["output_wav"]),
+                        line_type=task.get("line_type"),
                         sha256_cache=sha256_cache,
                     )
                     res = self._engine_manager.generate(req)
                     up = res.used_params or {}
                     retries = int(up.get("tail_retry_count") or 0)
                     suspect = bool(up.get("tail_cut_suspect"))
+                    long_dialogue_split = bool(up.get("long_dialogue_split"))
 
-                    if suspect:
+                    if suspect or long_dialogue_split:
+                        reasons: list[str] = []
+                        if suspect:
+                            reasons.append("リトライ後も末尾50msの音圧が高く語尾切れ疑いが残存しています")
+                        if long_dialogue_split:
+                            char_cnt = up.get("long_dialogue_char_count") or len(task["text"])
+                            seg_cnt = up.get("sentence_count") or 1
+                            reasons.append(
+                                f"120文字超えの長台詞（{char_cnt}文字）のため安全対策として{seg_cnt}分割しました"
+                            )
                         warn_record = {
                             "line_id": lid,
                             "line_index": task["line_index"],
@@ -347,10 +365,18 @@ class BatchJobManager:
                             "speaker_name": task["speaker_name"],
                             "engine": task["engine"],
                             "text_preview": task["text"][:80],
+                            "warning_type": (
+                                "tail_cut_and_long_dialogue_split"
+                                if (suspect and long_dialogue_split)
+                                else ("tail_cut" if suspect else "long_dialogue_split")
+                            ),
                             "tail_retry_count": retries,
                             "tail_last_50ms_db": up.get("tail_last_50ms_db"),
                             "tail_utterance_median_db": up.get("tail_utterance_median_db"),
-                            "reason": "リトライ後も末尾50msの音圧が高く語尾切れ疑いが残存しています",
+                            "long_dialogue_split": long_dialogue_split,
+                            "long_dialogue_char_count": up.get("long_dialogue_char_count"),
+                            "sentence_count": up.get("sentence_count"),
+                            "reason": " / ".join(reasons),
                             "timestamp": datetime.now(timezone.utc).astimezone().isoformat(),
                         }
                         warnings_by_id[lid] = warn_record

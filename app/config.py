@@ -3,9 +3,9 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 CONFIG_PATH = ROOT_DIR / "config.json"
@@ -37,6 +37,10 @@ class V5Config(BaseModel):
     codec_precision: str = "fp32"
 
 
+SrefSplitMode = Literal["off", "sentence", "long_110"]
+_VALID_SPLIT_MODES = ("off", "sentence", "long_110")
+
+
 class SrefConfig(BaseModel):
     speech_bin: str = str(BIN_DIR / "speech.exe")
     gguf_path: str = str(GGUF_DIR / "Irodori-TTS-884M-sref-v4.1-Q8_0.gguf")
@@ -50,7 +54,8 @@ class SrefConfig(BaseModel):
     ref_silence_threshold_db: float = -38.0
     ref_max_internal_silence_sec: float = 0.50
     ref_target_internal_silence_sec: float = 0.22
-    client_sentence_split: bool = True
+    split_mode: SrefSplitMode = "off"
+    client_sentence_split: bool = False
     sentence_pause_sec: float = 0.30
     strip_trailing_period: bool = False
     default_duration_scale: float = 1.05
@@ -59,6 +64,24 @@ class SrefConfig(BaseModel):
     tail_guard_max_retries: int = 2
     tail_guard_last50_db: float = -28.0
     tail_guard_rel_db: float = 14.0
+
+    @model_validator(mode="before")
+    @classmethod
+    def _sync_split_mode_compat(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        raw_mode = out.get("split_mode")
+        if raw_mode in _VALID_SPLIT_MODES:
+            out["client_sentence_split"] = raw_mode == "sentence"
+        elif "client_sentence_split" in out:
+            legacy_on = bool(out.get("client_sentence_split"))
+            out["split_mode"] = "sentence" if legacy_on else "off"
+            out["client_sentence_split"] = legacy_on
+        else:
+            out["split_mode"] = "off"
+            out["client_sentence_split"] = False
+        return out
 
 
 class V5SrefConfig(BaseModel):
@@ -131,7 +154,14 @@ def update_config(patch: dict[str, Any]) -> AppConfig:
     current = load_config().model_dump(mode="json")
     for key, val in patch.items():
         if key in ("v5", "sref", "v5_sref") and isinstance(val, dict) and isinstance(current.get(key), dict):
-            current[key].update(val)
+            merged = dict(current[key])
+            merged.update(val)
+            if key == "sref":
+                if "split_mode" in val and val["split_mode"] in _VALID_SPLIT_MODES:
+                    merged["client_sentence_split"] = val["split_mode"] == "sentence"
+                elif "client_sentence_split" in val and "split_mode" not in val:
+                    merged["split_mode"] = "sentence" if bool(val["client_sentence_split"]) else "off"
+            current[key] = merged
         else:
             current[key] = val
     updated = AppConfig.model_validate(current)

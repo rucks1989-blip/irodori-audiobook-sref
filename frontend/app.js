@@ -1133,6 +1133,12 @@
     }
   }
 
+  function resolveSrefSplitMode(srefCfg) {
+    const mode = srefCfg?.split_mode;
+    if (mode === "off" || mode === "sentence" || mode === "long_110") return mode;
+    return srefCfg?.client_sentence_split ? "sentence" : "off";
+  }
+
   async function openSettingsModal() {
     const cfg = await apiJson("/api/config");
     state.config = cfg;
@@ -1142,7 +1148,7 @@
     const srefCfg = cfg.sref || {};
     $("cfgSrefStripBrackets").checked = srefCfg.strip_outer_brackets !== false;
     $("cfgSrefAutoCleanRef").checked = srefCfg.auto_clean_ref_wav !== false;
-    $("cfgSrefClientSplit").checked = srefCfg.client_sentence_split !== false;
+    $("cfgSrefSplitMode").value = resolveSrefSplitMode(srefCfg);
     $("cfgSrefSentencePause").value = srefCfg.sentence_pause_sec ?? 0.30;
     $("cfgSrefStripPeriod").checked = Boolean(srefCfg.strip_trailing_period);
     $("cfgSrefDefaultDurScale").value = Number(srefCfg.default_duration_scale ?? 1.05).toFixed(2);
@@ -1398,6 +1404,7 @@
         const srefDurVal = parseFloat($("cfgSrefDefaultDurScale").value || "1.05");
         const v5DurVal = parseFloat($("cfgV5SrefDefaultDurScale").value || "1.05");
         const clampDur = (v) => (Number.isFinite(v) ? Math.max(1.0, Math.min(1.15, Number(v.toFixed(2)))) : 1.05);
+        const srefSplitMode = $("cfgSrefSplitMode").value || "off";
         const updated = await apiJson("/api/config", {
           method: "PATCH",
           body: JSON.stringify({
@@ -1407,7 +1414,8 @@
             sref: {
               strip_outer_brackets: $("cfgSrefStripBrackets").checked,
               auto_clean_ref_wav: $("cfgSrefAutoCleanRef").checked,
-              client_sentence_split: $("cfgSrefClientSplit").checked,
+              split_mode: srefSplitMode,
+              client_sentence_split: srefSplitMode === "sentence",
               sentence_pause_sec: Number.isFinite(pauseVal) ? Math.max(0, Math.min(2.0, pauseVal)) : 0.30,
               strip_trailing_period: $("cfgSrefStripPeriod").checked,
               default_duration_scale: clampDur(srefDurVal),

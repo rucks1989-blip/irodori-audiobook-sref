@@ -645,6 +645,7 @@ def resolve_cast_to_request(
     text: str,
     project_dir: Path,
     output_path: str | None = None,
+    line_type: str | None = None,
     sha256_cache: dict[tuple[str, int, int], str] | None = None,
 ) -> GenerateRequestData:
     clean_text = (text or "").strip()
@@ -689,6 +690,7 @@ def resolve_cast_to_request(
                     style_caption=style_caption,
                     sref=item_sref,
                     output_path=output_path,
+                    line_type=line_type,
                     params=params,
                 )
 
@@ -706,6 +708,7 @@ def resolve_cast_to_request(
                 ref_library_id=lib_id,
                 ref_sha256=digest,
                 output_path=output_path,
+                line_type=line_type,
                 params=params,
             )
 
@@ -717,6 +720,7 @@ def resolve_cast_to_request(
                 voice_caption=item_vc,
                 style_caption=style_caption,
                 output_path=output_path,
+                line_type=line_type,
                 params=params,
             )
         if not item_wav.is_file():
@@ -733,6 +737,7 @@ def resolve_cast_to_request(
             ref_library_id=lib_id,
             ref_sha256=digest,
             output_path=output_path,
+            line_type=line_type,
             params=params,
         )
 
@@ -750,6 +755,7 @@ def resolve_cast_to_request(
             style_caption=style_caption,
             sref=sref,
             output_path=output_path,
+            line_type=line_type,
             params=params,
         )
 
@@ -778,6 +784,7 @@ def resolve_cast_to_request(
             ref_source="upload",
             ref_sha256=digest,
             output_path=output_path,
+            line_type=line_type,
             params=params,
         )
 
@@ -793,6 +800,7 @@ def resolve_cast_to_request(
             voice_caption=vc,
             style_caption=style_caption,
             output_path=output_path,
+            line_type=line_type,
             params=params,
         )
 

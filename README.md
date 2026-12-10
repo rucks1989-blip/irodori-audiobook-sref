@@ -228,7 +228,8 @@ copy vendor\speech.cpp\build-vulkan\speech.exe bin\speech.exe
    - `Sref` 系エンジンに長い無音を含む参照 WAV を渡すと、生成音声が崩れたり宇宙語（意味不明な発話）になったりしやすくなります。
    - 設定の **「参照WAVの無音自動クリーン化 (`auto_clean_ref_wav`)」を ON（既定値）** にしておくことを強く推奨します。
 3. **`v5-Sref` と `v4.1-Sref` の文分割の違い**
-   - `v4.1-Sref` は既定でクライアント側の文分割（`client_sentence_split: true`）が有効です。
+   - `v4.1-Sref` は設定／バッチ画面の「文分割」で 3 モード（`off`：分割しない（既定）／`sentence`：句点ごとに分割／`long_110`：長文分割（110文字版））を選択できます（従来の `client_sentence_split` とも後方互換）。
+   - **`long_110`（長文分割・110文字版）の仕様**：地の文（およびスタジオ単発生成）は 110 文字以下なら句点が複数あっても分割せず、110 文字を超える場合のみ 110 文字以内の文末記号（`。！？`）→ 読点（`、`）→ 110 文字強制分割の順でチャンク分割します。セリフは声質ブレ防止のため原則分割しませんが、v4 の 30 秒制限によるハルシネーションを防ぐため **120 文字を超える超長台詞のみ** 非常分割し、`koe_seed_output/batch_warnings.json` に記録します。
    - `v5-Sref` は長文・複文の連続読み上げに強い一方、`<whisper>...</whisper>` のようなスコープタグを途中で分割するとタグ構造が壊れるため、**スコープタグを含まない複文のみ自動分割（`auto_split_multi_sentence: true`）** する仕様になっています。
 4. **`.speaker.safetensors` は `v5-Small (PyTorch)` 専用です**
    - `speech.cpp` を使う `v4.1-Sref` / `v5-Sref` では `.speaker.safetensors` ファイルを読み込めません（指定時はエラーになります）。`v5-Small` エンジンへ切り替えてご使用ください。

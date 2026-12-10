@@ -158,11 +158,17 @@
     }
   }
 
+  function resolveSrefSplitMode(srefSettings) {
+    const mode = srefSettings?.split_mode;
+    if (mode === "off" || mode === "sentence" || mode === "long_110") return mode;
+    return srefSettings?.client_sentence_split ? "sentence" : "off";
+  }
+
   function syncSrefPreprocessUi(srefSettings, v5SrefSettings) {
     if (srefSettings) {
       $("batchSrefStripBrackets").checked = srefSettings.strip_outer_brackets !== false;
       $("batchSrefAutoCleanRef").checked = srefSettings.auto_clean_ref_wav !== false;
-      $("batchSrefClientSplit").checked = srefSettings.client_sentence_split !== false;
+      $("batchSrefSplitMode").value = resolveSrefSplitMode(srefSettings);
       $("batchSrefSentencePause").value = Number(srefSettings.sentence_pause_sec ?? 0.30).toFixed(2);
       $("batchSrefStripPeriod").checked = Boolean(srefSettings.strip_trailing_period);
       $("batchTailGuard").checked = srefSettings.tail_guard_enabled !== false;
@@ -185,6 +191,7 @@
       ? Math.max(1.0, Math.min(1.15, Number(durVal.toFixed(2))))
       : 1.05;
     $("batchDefaultDurScale").value = clampedDur.toFixed(2);
+    const srefSplitMode = $("batchSrefSplitMode").value || "off";
     const guardEnabled = $("batchTailGuard").checked;
     const v5AutoSplit = $("batchV5AutoSplitMulti").checked;
     try {
@@ -194,7 +201,8 @@
           sref: {
             strip_outer_brackets: $("batchSrefStripBrackets").checked,
             auto_clean_ref_wav: $("batchSrefAutoCleanRef").checked,
-            client_sentence_split: $("batchSrefClientSplit").checked,
+            split_mode: srefSplitMode,
+            client_sentence_split: srefSplitMode === "sentence",
             sentence_pause_sec: clampedPause,
             strip_trailing_period: $("batchSrefStripPeriod").checked,
             default_duration_scale: clampedDur,
@@ -1102,11 +1110,15 @@
           cast,
           text,
           line_id: lineId,
+          line_type: chosen?.type || null,
         }),
       });
       batchState.auditionResults[ch.character_id] = res;
       const up = res.used_params || {};
       const guardNotes = [];
+      if (up.long_dialogue_split) {
+        guardNotes.push(`長台詞非常分割(${up.sentence_count || 2}分割)`);
+      }
       if (Number(up.tail_retry_count || 0) > 0) {
         guardNotes.push(`語尾ガード ${up.tail_retry_count}回再推論`);
       }
@@ -1362,13 +1374,21 @@
     }
     box.classList.remove("hidden");
     list.innerHTML = warnings
-      .map(
-        (w) => `
+      .map((w) => {
+        const badges = [];
+        if (w.tail_last_50ms_db !== undefined && w.tail_last_50ms_db !== null) {
+          badges.push(`末尾50ms: ${esc(w.tail_last_50ms_db)}dB (リトライ ${esc(w.tail_retry_count || 0)}回)`);
+        }
+        if (w.long_dialogue_split) {
+          badges.push(`長台詞非常分割 (${esc(w.sentence_count || "-")}分割)`);
+        }
+        const badgeText = badges.length > 0 ? ` — ${badges.join(" / ")}` : "";
+        return `
       <div class="batch-warning-item">
-        <strong>[${esc(w.line_id)}]</strong> ${esc(w.speaker_name || w.speaker_id)} (${esc(w.engine)}) — 末尾50ms: ${esc(w.tail_last_50ms_db)}dB (リトライ ${esc(w.tail_retry_count)}回)
+        <strong>[${esc(w.line_id)}]</strong> ${esc(w.speaker_name || w.speaker_id)} (${esc(w.engine)})${badgeText}
         <div class="hint">${esc(w.reason || "")} / ${esc(w.text_preview || "")}</div>
-      </div>`
-      )
+      </div>`;
+      })
       .join("");
   }
 
@@ -1562,7 +1582,7 @@
     [
       "batchSrefStripBrackets",
       "batchSrefAutoCleanRef",
-      "batchSrefClientSplit",
+      "batchSrefSplitMode",
       "batchSrefSentencePause",
       "batchSrefStripPeriod",
       "batchV5AutoSplitMulti",

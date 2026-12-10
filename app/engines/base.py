@@ -22,6 +22,7 @@ class GenerateRequestData:
     ref_library_id: str | None = None
     ref_sha256: str | None = None
     output_path: str | None = None
+    line_type: str | None = None
     params: dict[str, Any] = field(default_factory=dict)
 
 

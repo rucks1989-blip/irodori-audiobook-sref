@@ -521,9 +521,13 @@
           <input type="checkbox" id="batchSrefAutoCleanRef" checked />
           <span>参照WAV無音を自動クリーン化</span>
         </label>
-        <label class="checkbox-label">
-          <input type="checkbox" id="batchSrefClientSplit" checked />
-          <span>句点等で文分割して推論</span>
+        <label class="inline-num-label" title="v4.1-Srefの文分割モード（既定: 分割しない）">
+          <span>文分割:</span>
+          <select id="batchSrefSplitMode">
+            <option value="off">分割しない</option>
+            <option value="sentence">句点ごとに分割</option>
+            <option value="long_110">長文分割（110文字版）</option>
+          </select>
         </label>
         <label class="inline-num-label">
           <span>文間無音(秒):</span>
@@ -761,10 +765,14 @@
             <input type="checkbox" id="cfgSrefAutoCleanRef" checked />
             <span>参照WAVの先頭/末尾無音トリム＆長い中無音（0.5s以上）を自動圧縮して登録する（元WAVは非破壊）</span>
           </label>
-          <label class="checkbox-label">
-            <input type="checkbox" id="cfgSrefClientSplit" checked />
-            <span>句点（。！？）で文分割して個別推論し、自然な文間無音で結合する</span>
-          </label>
+          <div>
+            <label class="field-label" for="cfgSrefSplitMode">v4.1-Sref 文分割モード</label>
+            <select id="cfgSrefSplitMode">
+              <option value="off">分割しない（既定）</option>
+              <option value="sentence">句点（。！？）ごとに分割</option>
+              <option value="long_110">長文分割（110文字版：地の文110文字超/セリフ120文字超のみ分割）</option>
+            </select>
+          </div>
           <div class="inline-grid">
             <div>
               <label class="field-label" for="cfgSrefSentencePause">文間無音時間（秒）</label>
