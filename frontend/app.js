@@ -443,17 +443,37 @@
     }
   }
 
+  function updateBlendWeightSumUi() {
+    const badge = $("blendWeightSumBadge");
+    if (!badge) return;
+    let wSum = 0.0;
+    let absSum = 0.0;
+    for (const row of state.blendRows) {
+      const w = Number(row?.weight);
+      if (!Number.isFinite(w)) continue;
+      wSum += w;
+      absSum += Math.abs(w);
+    }
+    const invalid = absSum <= 0.0 || Math.abs(wSum) <= 1e-6 * absSum;
+    badge.textContent = invalid
+      ? `合計: ${wSum.toFixed(2)} ⚠ 0付近は不可`
+      : `合計: ${wSum.toFixed(2)}`;
+    badge.classList.toggle("is-invalid", invalid);
+  }
+
   function renderBlendRows() {
     const container = $("blendRows");
     container.innerHTML = "";
     state.blendRows.forEach((row, idx) => {
       const div = document.createElement("div");
       div.className = "blend-row";
+      const curW = Number.isFinite(Number(row.weight)) ? Number(row.weight) : 0.5;
+      const clampedSlider = Math.max(-1.0, Math.min(2.0, curW));
       div.innerHTML = `
         <input type="number" class="blend-seed" min="0" step="1" value="${escapeHtml(row.seed)}" />
         <button type="button" class="btn btn-ghost btn-xs blend-rand" title="ランダムシード">🎲</button>
-        <input type="range" class="blend-slider" min="0.05" max="1.0" step="0.05" value="${Number(row.weight).toFixed(2)}" />
-        <input type="number" class="blend-weight" min="0.01" max="10" step="0.05" value="${Number(row.weight).toFixed(2)}" />
+        <input type="range" class="blend-slider" min="-1.0" max="2.0" step="0.05" value="${clampedSlider.toFixed(2)}" />
+        <input type="number" class="blend-weight" min="-1.0" max="2.0" step="0.05" value="${curW.toFixed(2)}" />
         <button type="button" class="btn btn-ghost btn-xs blend-del" title="削除">✕</button>
       `;
       const seedEl = div.querySelector(".blend-seed");
@@ -477,12 +497,27 @@
         state.blendRows[idx].weight = w;
         weightEl.value = w.toFixed(2);
         syncSrefPreview();
+        updateBlendWeightSumUi();
       });
       weightEl.addEventListener("input", () => {
-        const w = parseFloat(weightEl.value || "0.5") || 0.5;
+        const raw = weightEl.value.trim();
+        if (raw === "" || raw === "-" || raw === "." || raw === "-.") return;
+        const w = parseFloat(raw);
+        if (!Number.isFinite(w)) return;
         state.blendRows[idx].weight = w;
-        if (w >= 0.05 && w <= 1.0) sliderEl.value = w.toFixed(2);
+        if (w >= -1.0 && w <= 2.0) sliderEl.value = w.toFixed(2);
         syncSrefPreview();
+        updateBlendWeightSumUi();
+      });
+      weightEl.addEventListener("change", () => {
+        let w = parseFloat(weightEl.value);
+        if (!Number.isFinite(w)) w = 0.5;
+        w = Math.max(-1.0, Math.min(2.0, Number(w.toFixed(2))));
+        state.blendRows[idx].weight = w;
+        weightEl.value = w.toFixed(2);
+        sliderEl.value = w.toFixed(2);
+        syncSrefPreview();
+        updateBlendWeightSumUi();
       });
       delEl.addEventListener("click", () => {
         if (state.blendRows.length <= 1) return;
@@ -492,6 +527,7 @@
       });
       container.appendChild(div);
     });
+    updateBlendWeightSumUi();
   }
 
   function parseSrefString(srefStr) {
@@ -503,7 +539,7 @@
     const [bodyPart, queryPart] = bodyAndQuery.split("?");
     let temp = 1.0;
     if (queryPart) {
-      const m = queryPart.match(/(?:^|&)t=([0-9.]+)/i);
+      const m = queryPart.match(/(?:^|&)(?:t|temperature)=([0-9.]+)/i);
       if (m) {
         const parsedT = parseFloat(m[1]);
         if (Number.isFinite(parsedT)) temp = parsedT;
@@ -520,6 +556,30 @@
       entries.push({ seed, weight: Number.isFinite(weight) ? weight : 0.5 });
     }
     return { entries, temp };
+  }
+
+  function validateSrefForGenerate(srefStr) {
+    const raw = String(srefStr || "").trim();
+    if (!raw) {
+      return "sref シードまたはブレンドを指定してください（例: sref:12345）。";
+    }
+    const parsed = parseSrefString(raw);
+    if (parsed.entries.length === 0) {
+      return "有効な sref シードまたはブレンドを指定してください（例: sref:12345）。";
+    }
+    let wSum = 0.0;
+    let absSum = 0.0;
+    for (const entry of parsed.entries) {
+      if (!Number.isFinite(entry.weight)) {
+        return "sref ブレンド重みは有限の数値である必要があります。";
+      }
+      wSum += entry.weight;
+      absSum += Math.abs(entry.weight);
+    }
+    if (!Number.isFinite(wSum) || !Number.isFinite(absSum) || absSum <= 0.0 || Math.abs(wSum) <= 1e-6 * absSum) {
+      return "ブレンド重みの合計が 0（または 0 に近すぎます）。合計が 0 以外（推奨 1.00 前後）になるよう調整してください。";
+    }
+    return null;
   }
 
   function addSeedsToBlend(seeds, targetEngine = null) {
@@ -704,6 +764,12 @@
       const compat = getRefCompatibilityIssue();
       if (compat && compat.blocked) {
         showError(compat.message);
+        return;
+      }
+    } else if (isSrefEngine(state.engine)) {
+      const srefErr = validateSrefForGenerate($("srefFinalInput").value.trim());
+      if (srefErr) {
+        showError(srefErr);
         return;
       }
     }

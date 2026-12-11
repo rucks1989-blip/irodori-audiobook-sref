@@ -1474,3 +1474,127 @@ textarea:focus {
   height: 32px;
   margin-top: 2px;
 }
+
+/* Batch Gender Toggle, Temperature, Gacha & Undo */
+.bulk-temp-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.bulk-temp-label input[type="number"] {
+  width: 66px;
+  padding: 3px 6px;
+  font-size: 0.78rem;
+}
+
+.bulk-auto-audition-label {
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.char-gender-toggle {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  overflow: hidden;
+  background: #ffffff;
+  flex-shrink: 0;
+}
+
+.gender-pill-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  font-weight: 700;
+  padding: 3px 9px;
+  cursor: pointer;
+  line-height: 1.3;
+  border-right: 1px solid var(--border);
+}
+
+.gender-pill-btn:last-child {
+  border-right: none;
+}
+
+.gender-pill-btn:hover {
+  background: #f1f5f9;
+  color: var(--text);
+}
+
+.gender-pill-btn.active.is-male {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+
+.gender-pill-btn.active.is-female {
+  background: #fce7f3;
+  color: #be185d;
+}
+
+.gender-pill-btn.active.is-unknown {
+  background: #e2e8f0;
+  color: #334155;
+}
+
+.char-btn-gacha {
+  border-color: #c4b5fd;
+  background: #f5f3ff;
+  color: #5b21b6;
+  font-weight: 700;
+}
+
+.char-btn-gacha:hover:not(:disabled) {
+  background: #ede9fe;
+  border-color: #a78bfa;
+}
+
+.char-btn-contrast-gacha {
+  border-color: #fcd34d;
+  background: #fffbeb;
+  color: #b45309;
+  font-weight: 700;
+}
+
+.char-btn-contrast-gacha:hover:not(:disabled) {
+  background: #fef3c7;
+  border-color: #f59e0b;
+}
+
+.char-btn-undo:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.blend-hint-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.blend-weight-sum {
+  font-family: Consolas, monospace;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--text);
+  background: var(--surface-alt);
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  padding: 2px 9px;
+  white-space: nowrap;
+}
+
+.blend-weight-sum.is-invalid {
+  background: var(--danger-soft);
+  border-color: #fecaca;
+  color: #991b1b;
+}
+

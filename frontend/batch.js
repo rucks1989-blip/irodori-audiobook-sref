@@ -5,6 +5,35 @@
   const $ = (id) => document.getElementById(id);
   const shared = () => window.KoeSeedShared;
 
+  const GACHA_TEMP_STORAGE_KEY = "koeSeed.batchGachaTemp";
+  const GACHA_AUTO_AUD_STORAGE_KEY = "koeSeed.batchGachaAutoAudition";
+
+  function clampGachaTemp(val) {
+    const num = parseFloat(val);
+    if (!Number.isFinite(num)) return 1.25;
+    return Math.round(Math.max(1.0, Math.min(1.45, num)) * 100) / 100;
+  }
+
+  function loadInitialGachaTemp() {
+    try {
+      const saved = localStorage.getItem(GACHA_TEMP_STORAGE_KEY);
+      if (saved !== null) return clampGachaTemp(saved);
+    } catch {
+      // ignore
+    }
+    return 1.25;
+  }
+
+  function loadInitialGachaAutoAudition() {
+    try {
+      const saved = localStorage.getItem(GACHA_AUTO_AUD_STORAGE_KEY);
+      if (saved !== null) return saved !== "false";
+    } catch {
+      // ignore
+    }
+    return true;
+  }
+
   const batchState = {
     activeMainTab: "studio", // "studio" | "batch"
     project: null,
@@ -24,6 +53,13 @@
     selectedSampleIdx: {}, // character_id -> selected sample index
     keepContext: null,
     lastKeepGender: null,
+    gachaTemperature: loadInitialGachaTemp(),
+    gachaAutoAudition: loadInitialGachaAutoAudition(),
+    gachaUndoStack: {}, // character_id -> Array<snapshot>
+    gachaExcludeSrefs: {}, // character_id -> Array<string>
+    gachaMeta: {}, // character_id -> { band, min_distance, temperature, sref }
+    auditionBusy: {}, // character_id -> boolean
+    bulkAssignBusy: false,
   };
 
   function showBatchError(msg) {
@@ -105,7 +141,9 @@
     return { engine, sref, style_caption, matchedAudition };
   }
 
-  function inferDefaultGender(ch) {
+  function inferDefaultGender(ch, cast) {
+    if (cast?.gender === "male" || cast?.gender === "female") return cast.gender;
+    if (cast?.gender === "unknown") return "other";
     const text = `${ch?.casting_hint || ""} ${ch?.display_name || ""}`;
     const femaleHints = ["女性", "少女", "お姉さん", "姉", "妹", "母", "おばあさん", "姫", "嬢", "魔女", "女"];
     const maleHints = ["男性", "少年", "青年", "オジサン", "おじさん", "兄", "弟", "父", "おじいさん", "紳士", "男"];
@@ -114,6 +152,76 @@
     if (hasFemale && !hasMale) return "female";
     if (hasMale && !hasFemale) return "male";
     return batchState.lastKeepGender || "other";
+  }
+
+  function pickDefaultSampleIndex(samples) {
+    if (!Array.isArray(samples) || samples.length === 0) return 0;
+    const lengths = samples.map((s) => String(s?.text || "").trim().length);
+    if (lengths[0] >= 10 && lengths[0] <= 60) return 0;
+    const midIdx = lengths.findIndex((len) => len >= 15 && len <= 45);
+    if (midIdx >= 0) return midIdx;
+    const okIdx = lengths.findIndex((len) => len >= 10 && len <= 60);
+    if (okIdx >= 0) return okIdx;
+    let bestIdx = 0;
+    let bestDiff = Math.abs(lengths[0] - 30);
+    for (let i = 1; i < lengths.length; i++) {
+      const diff = Math.abs(lengths[i] - 30);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  function collectProjectExistingSrefs(targetEngine, excludeCid = null) {
+    const libItems = shared().getLibraryItems();
+    const out = [];
+    const seen = new Set();
+    const pushSref = (raw) => {
+      const norm = normalizeSrefInput(raw);
+      if (norm && !seen.has(norm)) {
+        seen.add(norm);
+        out.push(norm);
+      }
+    };
+    Object.entries(batchState.castMap || {}).forEach(([cid, cast]) => {
+      if (excludeCid && cid === excludeCid) return;
+      if (!cast || cast.engine !== targetEngine) return;
+      if (cast.voice_mode === "sref" && cast.sref) {
+        pushSref(cast.sref);
+      } else if (cast.voice_mode === "library" && cast.library_item_id) {
+        const item = libItems.find((x) => x.id === cast.library_item_id);
+        const useMode = cast.library_use_mode || "auto";
+        if (
+          item &&
+          item.sref &&
+          !item.ref_kind &&
+          (useMode === "sref" || (useMode === "auto" && item.engine === targetEngine))
+        ) {
+          pushSref(item.sref);
+        }
+      }
+    });
+    return out;
+  }
+
+  function pushExcludeSref(cid, rawSref) {
+    const norm = normalizeSrefInput(rawSref);
+    if (!norm) return;
+    const arr = batchState.gachaExcludeSrefs[cid] || (batchState.gachaExcludeSrefs[cid] = []);
+    if (!arr.includes(norm)) {
+      arr.push(norm);
+      if (arr.length > 40) arr.shift();
+    }
+  }
+
+  function getGachaTemperature() {
+    const el = $("batchSrefGachaTemp");
+    const val = clampGachaTemp(el ? el.value : batchState.gachaTemperature);
+    batchState.gachaTemperature = val;
+    if (el) el.value = val.toFixed(2);
+    return val;
   }
 
   function isCastAssigned(cast) {
@@ -287,10 +395,19 @@
     showBatchInfo(null);
     $("btnBatchLoadProject").disabled = true;
     try {
+      const prevProjectDir = batchState.project?.project_dir || null;
       const data = await shared().apiJson("/api/batch/project/load", {
         method: "POST",
         body: JSON.stringify({ project_dir: target }),
       });
+      if (prevProjectDir && prevProjectDir !== data.project_dir) {
+        batchState.gachaUndoStack = {};
+        batchState.gachaExcludeSrefs = {};
+        batchState.gachaMeta = {};
+        batchState.selectedSampleIdx = {};
+        batchState.auditionResults = {};
+      }
+      batchState.auditionBusy = {};
       batchState.project = data;
       batchState.characters = data.characters || [];
       batchState.castMap = {};
@@ -552,6 +669,15 @@
         )
         .join("");
 
+      const isSref = isSrefEngine(cast.engine);
+      const isBusy = Boolean(batchState.auditionBusy[cid]);
+      const undoCount = (batchState.gachaUndoStack[cid] || []).length;
+      const genderVal =
+        cast.gender === "male" || cast.gender === "female" || cast.gender === "unknown"
+          ? cast.gender
+          : "unknown";
+      cast.gender = genderVal;
+
       let voiceInputHtml = "";
       if (cast.voice_mode === "library") {
         const libOptions = [
@@ -588,7 +714,7 @@
         voiceInputHtml = `
           <div class="input-with-btn">
             <input type="text" class="char-sref-input" value="${esc(cast.sref || "")}" placeholder="例: sref:12345 または sref:256:0.5,4096:0.5?t=0.9" />
-            <button type="button" class="btn btn-secondary btn-xs char-random-sref" title="ランダムシード生成">🎲</button>
+            <button type="button" class="btn btn-secondary btn-xs char-random-sref" ${isBusy ? "disabled" : ""} title="現在の性別設定で🎲性別ガチャ（被り防止）">🎲</button>
           </div>
         `;
       } else if (cast.voice_mode === "file") {
@@ -612,9 +738,10 @@
       }
 
       const samples = ch.sample_lines || [];
-      const savedSampleIdx = Number.isInteger(batchState.selectedSampleIdx[cid])
-        ? batchState.selectedSampleIdx[cid]
-        : 0;
+      if (!Number.isInteger(batchState.selectedSampleIdx[cid]) || batchState.selectedSampleIdx[cid] >= samples.length) {
+        batchState.selectedSampleIdx[cid] = pickDefaultSampleIndex(samples);
+      }
+      const savedSampleIdx = batchState.selectedSampleIdx[cid];
       const sampleOpts =
         samples.length > 0
           ? samples
@@ -627,9 +754,18 @@
 
       const aud = batchState.auditionResults[cid];
       const keepEnabled = canKeepSref(cast, aud);
+      const gMeta = batchState.gachaMeta[cid];
+      const normCastSref = normalizeSrefInput(cast.sref);
+      const gModePrefix = gMeta?.mode === "contrast" ? "⚡ 個性派 · " : "";
+      const gMetaText =
+        gMeta && gMeta.sref && normCastSref === normalizeSrefInput(gMeta.sref)
+          ? `${gModePrefix}Band ${gMeta.band}${gMeta.min_distance != null ? ` / 距離 ${gMeta.min_distance}` : ""}`
+          : "";
       const audAudioHtml = aud
         ? `<audio controls src="${aud.audio_url}?t=${Date.now()}" class="audio-player batch-audition-player"></audio>
-           <span class="hint">${aud.duration_sec}s / 推論 ${aud.elapsed_sec}s (${esc(aud.engine)})</span>`
+           <span class="hint">${aud.duration_sec}s / 推論 ${aud.elapsed_sec}s (${esc(aud.engine)})${gMetaText ? ` · ${esc(gMetaText)}` : ""}</span>`
+        : gMetaText
+        ? `<span class="hint char-aud-meta">${esc(gMetaText)}</span>`
         : `<span class="hint char-aud-meta"></span>`;
 
       card.innerHTML = `
@@ -649,6 +785,11 @@
               ${aliasesText ? `<div class="batch-char-hint">別名: ${esc(aliasesText)}</div>` : ""}
               <div class="ref-silence-badge char-ref-warn-slot ${ch.ref_wav_warning ? "" : "hidden"}">${ch.ref_wav_warning ? `⚠ ${esc(ch.ref_wav_warning)}` : ""}</div>
             </div>
+          </div>
+          <div class="char-gender-toggle" role="group" aria-label="キャラ性別設定">
+            <button type="button" class="gender-pill-btn is-male ${genderVal === "male" ? "active" : ""}" data-gender="male" title="男性帯域を優先">男</button>
+            <button type="button" class="gender-pill-btn is-female ${genderVal === "female" ? "active" : ""}" data-gender="female" title="女性帯域を優先">女</button>
+            <button type="button" class="gender-pill-btn is-unknown ${genderVal === "unknown" ? "active" : ""}" data-gender="unknown" title="全帯域対象">不明</button>
           </div>
         </div>
 
@@ -681,7 +822,10 @@
 
         <div class="batch-audition-row">
           <select class="batch-audition-select">${sampleOpts}</select>
-          <button type="button" class="btn btn-secondary btn-xs char-btn-audition">▶ 1行テスト試聴</button>
+          <button type="button" class="btn btn-secondary btn-xs char-btn-gacha" ${!isSref || isBusy ? "disabled" : ""} title="${isSref ? "設定された性別の帯域＆声被り防止で新しいSrefを引く" : "Srefエンジン（v4.1-Sref / v5-Sref）専用です"}">🎲 性別ガチャ</button>
+          <button type="button" class="btn btn-secondary btn-xs char-btn-contrast-gacha" ${!isSref || isBusy ? "disabled" : ""} title="${isSref ? "同性バンド内の引き算ブレンドで個性的な声を生成" : "Srefエンジン（v4.1-Sref / v5-Sref）専用です"}">⚡ 個性派ガチャ</button>
+          <button type="button" class="btn btn-ghost btn-xs char-btn-undo" ${undoCount === 0 || isBusy ? "disabled" : ""} title="再推論なしで直前の声へ戻す（残り ${undoCount} 件）">↩ 戻る</button>
+          <button type="button" class="btn btn-secondary btn-xs char-btn-audition" ${isBusy ? "disabled" : ""}>${isBusy ? "生成中..." : "▶ 1行テスト試聴"}</button>
           <button type="button" class="btn btn-secondary btn-xs char-btn-keep" ${keepEnabled ? "" : "disabled"} title="${keepEnabled ? "現在のSrefをメモ付きで声ライブラリへ保存" : "Sref シードを指定するか、Sref で1行試聴するとキープできます"}">📌 キープ</button>
           <div class="char-aud-player-wrap" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             ${audAudioHtml}
@@ -694,6 +838,18 @@
         if (e.target.checked) batchState.selectedCharIds.add(cid);
         else batchState.selectedCharIds.delete(cid);
         updateSelectedCharsSummary();
+      });
+
+      card.querySelectorAll(".char-gender-toggle .gender-pill-btn").forEach((gBtn) => {
+        gBtn.addEventListener("click", () => {
+          const nextGender = gBtn.dataset.gender;
+          if (!nextGender || cast.gender === nextGender) return;
+          cast.gender = nextGender;
+          card.querySelectorAll(".char-gender-toggle .gender-pill-btn").forEach((b) => {
+            b.classList.toggle("active", b.dataset.gender === nextGender);
+          });
+          scheduleSaveCast();
+        });
       });
 
       card.querySelector(".char-engine-select").addEventListener("change", (e) => {
@@ -764,11 +920,8 @@
 
       const randBtn = card.querySelector(".char-random-sref");
       if (randBtn) {
-        randBtn.addEventListener("click", () => {
-          cast.sref = `sref:${shared().randomIntSeed()}`;
-          scheduleSaveCast();
-          renderProjectSummary();
-          renderCharacters();
+        randBtn.addEventListener("click", async () => {
+          await runGenderGacha(ch, cast, card);
         });
       }
 
@@ -839,6 +992,18 @@
       card.querySelector(".batch-audition-select").addEventListener("change", (e) => {
         const idx = parseInt(e.target.value || "0", 10);
         batchState.selectedSampleIdx[cid] = Number.isFinite(idx) ? idx : 0;
+      });
+
+      card.querySelector(".char-btn-gacha").addEventListener("click", async () => {
+        await runGenderGacha(ch, cast, card, "standard");
+      });
+
+      card.querySelector(".char-btn-contrast-gacha").addEventListener("click", async () => {
+        await runGenderGacha(ch, cast, card, "contrast");
+      });
+
+      card.querySelector(".char-btn-undo").addEventListener("click", () => {
+        runUndoGacha(ch, cast);
       });
 
       card.querySelector(".char-btn-audition").addEventListener("click", async () => {
@@ -916,7 +1081,7 @@
     $("batchKeepMemo").value = "";
     $("batchKeepFavorite").checked = false;
 
-    const defaultGender = inferDefaultGender(ch);
+    const defaultGender = inferDefaultGender(ch, cast);
     document.querySelectorAll('input[name="batchKeepGender"]').forEach((rb) => {
       rb.checked = rb.value === defaultGender;
     });
@@ -1080,20 +1245,190 @@
     }
   }
 
-  async function runLineAudition(ch, cast, card) {
+  function syncCardBusyButtons(cid, card) {
+    if (!card) return;
+    const cast = batchState.castMap[cid];
+    const isBusy = Boolean(batchState.auditionBusy[cid]);
+    const isSref = isSrefEngine(cast?.engine);
+    const undoCount = (batchState.gachaUndoStack[cid] || []).length;
+
+    const gachaBtn = card.querySelector(".char-btn-gacha");
+    if (gachaBtn) gachaBtn.disabled = !isSref || isBusy;
+
+    const contrastBtn = card.querySelector(".char-btn-contrast-gacha");
+    if (contrastBtn) contrastBtn.disabled = !isSref || isBusy;
+
+    const randBtn = card.querySelector(".char-random-sref");
+    if (randBtn) randBtn.disabled = isBusy;
+
+    const undoBtn = card.querySelector(".char-btn-undo");
+    if (undoBtn) {
+      undoBtn.disabled = undoCount === 0 || isBusy;
+      undoBtn.title = `再推論なしで直前の声へ戻す（残り ${undoCount} 件）`;
+    }
+
+    const audBtn = card.querySelector(".char-btn-audition");
+    if (audBtn) {
+      audBtn.disabled = isBusy;
+      audBtn.textContent = isBusy ? "生成中..." : "▶ 1行テスト試聴";
+    }
+  }
+
+  async function runGenderGacha(ch, cast, card, mode = "standard") {
+    const cid = ch.character_id;
+    if (batchState.auditionBusy[cid]) return;
+    showBatchError(null);
+
+    if (!isSrefEngine(cast.engine)) {
+      showBatchError(`「${ch.display_name}」のエンジン（${cast.engine}）は Sref ガチャに対応していません。`);
+      return;
+    }
+
+    const gachaLabel = mode === "contrast" ? "⚡ 個性派ガチャ（引き算ブレンド）" : "🎲 性別ガチャ";
+    if (
+      (cast.voice_mode === "file" && (cast.ref_path || "").trim()) ||
+      (cast.voice_mode === "library" && cast.library_item_id)
+    ) {
+      const ok = confirm(
+        `「${ch.display_name}」は現在 ${cast.voice_mode === "library" ? "声ライブラリ" : "WAVファイル"} が設定されています。\n` +
+          `Sref 直接指定へ切り替えて ${gachaLabel} を実行しますか？（↩ 戻る で元に戻せます）`
+      );
+      if (!ok) return;
+    }
+
+    batchState.auditionBusy[cid] = true;
+    syncCardBusyButtons(cid, card);
+
+    const prevSnapshot = {
+      engine: cast.engine,
+      voice_mode: cast.voice_mode,
+      sref: cast.sref || "",
+      library_item_id: cast.library_item_id || null,
+      library_use_mode: cast.library_use_mode || "auto",
+      ref_path: cast.ref_path || "",
+      gachaMeta: batchState.gachaMeta[cid] ? { ...batchState.gachaMeta[cid] } : null,
+      audition: batchState.auditionResults[cid] ? { ...batchState.auditionResults[cid] } : null,
+    };
+    if (cast.sref) {
+      pushExcludeSref(cid, cast.sref);
+    }
+
+    let liveCard = card;
+    try {
+      const temp = getGachaTemperature();
+      const res = await shared().apiJson("/api/batch/sref/gacha-one", {
+        method: "POST",
+        body: JSON.stringify({
+          engine: cast.engine,
+          gender: cast.gender || "unknown",
+          mode,
+          temperature: temp,
+          existing_srefs: collectProjectExistingSrefs(cast.engine, cid),
+          exclude_srefs: batchState.gachaExcludeSrefs[cid] || [],
+        }),
+      });
+
+      const stack = batchState.gachaUndoStack[cid] || (batchState.gachaUndoStack[cid] = []);
+      stack.push(prevSnapshot);
+      if (stack.length > 10) stack.shift();
+
+      cast.voice_mode = "sref";
+      cast.sref = res.sref;
+      pushExcludeSref(cid, res.sref);
+      batchState.gachaMeta[cid] = {
+        mode: res.mode || mode,
+        band: res.band,
+        min_distance: res.min_distance,
+        temperature: res.temperature,
+        sref: res.sref,
+      };
+      delete batchState.auditionResults[cid];
+
+      scheduleSaveCast();
+      renderProjectSummary();
+      renderCharacters();
+
+      liveCard =
+        $("batchCharacterList")?.querySelector(`[data-character-id="${CSS.escape(cid)}"]`) ||
+        card;
+
+      if (batchState.gachaAutoAudition && liveCard) {
+        await runLineAudition(ch, cast, liveCard, { skipBusyGuard: true });
+      }
+    } catch (err) {
+      showBatchError(`${gachaLabel}エラー (${ch.display_name}): ${err.message}`);
+    } finally {
+      batchState.auditionBusy[cid] = false;
+      const finalCard =
+        $("batchCharacterList")?.querySelector(`[data-character-id="${CSS.escape(cid)}"]`) ||
+        liveCard;
+      syncCardBusyButtons(cid, finalCard);
+    }
+  }
+
+  function runUndoGacha(ch, cast) {
+    const cid = ch.character_id;
+    if (batchState.auditionBusy[cid]) return;
+    const stack = batchState.gachaUndoStack[cid];
+    if (!stack || stack.length === 0) return;
+
+    const prev = stack.pop();
+    if (cast.sref) {
+      pushExcludeSref(cid, cast.sref);
+    }
+
+    cast.engine = prev.engine;
+    cast.voice_mode = prev.voice_mode;
+    cast.sref = prev.sref;
+    cast.library_item_id = prev.library_item_id;
+    cast.library_use_mode = prev.library_use_mode;
+    cast.ref_path = prev.ref_path;
+
+    if (prev.gachaMeta) {
+      batchState.gachaMeta[cid] = { ...prev.gachaMeta };
+    } else {
+      delete batchState.gachaMeta[cid];
+    }
+
+    if (prev.audition) {
+      batchState.auditionResults[cid] = { ...prev.audition };
+    } else {
+      delete batchState.auditionResults[cid];
+    }
+
+    scheduleSaveCast();
+    renderProjectSummary();
+    renderCharacters();
+  }
+
+  async function runLineAudition(ch, cast, card, opts = {}) {
+    const cid = ch.character_id;
+    if (!opts.skipBusyGuard && batchState.auditionBusy[cid]) return;
     showBatchError(null);
     if (!isCastAssigned(cast)) {
       showBatchError(`「${ch.display_name}」の声が未割当です。声を割り当ててからテスト試聴してください。`);
       return;
     }
     const samples = ch.sample_lines || [];
-    const selIdx = parseInt(card.querySelector(".batch-audition-select").value || "0", 10);
+    const selEl = card.querySelector(".batch-audition-select");
+    const selIdx = selEl ? parseInt(selEl.value || "0", 10) : (batchState.selectedSampleIdx[cid] || 0);
     const chosen = samples[selIdx];
     const text = chosen?.text || `こんにちは、${ch.display_name}のテスト音声です。`;
     const lineId = chosen?.line_id || null;
 
+    if (!opts.skipBusyGuard) {
+      batchState.auditionBusy[cid] = true;
+      syncCardBusyButtons(cid, card);
+    }
+
     const proceed = await shared().ensureVramReadyBeforeInference();
-    if (!proceed) return;
+    if (!proceed) {
+      if (!opts.skipBusyGuard) {
+        batchState.auditionBusy[cid] = false;
+        syncCardBusyButtons(cid, card);
+      }
+      return;
+    }
 
     const btn = card.querySelector(".char-btn-audition");
     const wrap = card.querySelector(".char-aud-player-wrap");
@@ -1106,14 +1441,14 @@
         method: "POST",
         body: JSON.stringify({
           project_dir: batchState.project.project_dir,
-          character_id: ch.character_id,
+          character_id: cid,
           cast,
           text,
           line_id: lineId,
           line_type: chosen?.type || null,
         }),
       });
-      batchState.auditionResults[ch.character_id] = res;
+      batchState.auditionResults[cid] = res;
       const up = res.used_params || {};
       const guardNotes = [];
       if (up.long_dialogue_split) {
@@ -1126,18 +1461,27 @@
         guardNotes.push(`⚠ 語尾注意(${up.tail_last_50ms_db}dB)`);
       }
       const guardText = guardNotes.length > 0 ? ` [${guardNotes.join(" / ")}]` : "";
+      const gMeta = batchState.gachaMeta[cid];
+      const normResSref = normalizeSrefInput(res.sref);
+      const gModePrefix = gMeta?.mode === "contrast" ? "⚡ 個性派 · " : "";
+      const gMetaText =
+        gMeta && gMeta.sref && normResSref === normalizeSrefInput(gMeta.sref)
+          ? ` · ${gModePrefix}Band ${gMeta.band}${gMeta.min_distance != null ? ` / 距離 ${gMeta.min_distance}` : ""}`
+          : "";
       wrap.innerHTML = `
         <audio controls autoplay src="${res.audio_url}?t=${Date.now()}" class="audio-player batch-audition-player"></audio>
-        <span class="hint">${res.duration_sec}s / 推論 ${res.elapsed_sec}s (${shared().escapeHtml(res.engine)})${shared().escapeHtml(guardText)}</span>
+        <span class="hint">${res.duration_sec}s / 推論 ${res.elapsed_sec}s (${shared().escapeHtml(res.engine)})${shared().escapeHtml(gMetaText)}${shared().escapeHtml(guardText)}</span>
       `;
-      updateCardKeepButtonState(ch.character_id, card);
+      updateCardKeepButtonState(cid, card);
       shared().refreshStatus();
     } catch (err) {
       wrap.innerHTML = `<span class="hint" style="color:var(--danger)">失敗: ${shared().escapeHtml(err.message)}</span>`;
       showBatchError(`1行テスト試聴エラー (${ch.display_name}): ${err.message}`);
     } finally {
-      btn.disabled = false;
-      btn.textContent = "▶ 1行テスト試聴";
+      if (!opts.skipBusyGuard) {
+        batchState.auditionBusy[cid] = false;
+      }
+      syncCardBusyButtons(cid, card);
     }
   }
 
@@ -1181,29 +1525,74 @@
     renderCharacters();
   }
 
-  function assignRandomSrefToUnassigned(maxLinesOnly) {
-    if (!batchState.project) return;
+  async function assignRandomSrefToUnassigned(maxLinesOnly) {
+    if (!batchState.project || batchState.bulkAssignBusy) return;
+    showBatchError(null);
     const rawTarget = $("batchRandomSrefEngine")?.value || "v4.1-sref";
     const targetEngine = isSrefEngine(rawTarget) ? rawTarget : "v4.1-sref";
-    let count = 0;
+    const targets = [];
     batchState.characters.forEach((ch) => {
       const cid = ch.character_id;
       const cast = batchState.castMap[cid];
       if (isCastAssigned(cast)) return;
       if (maxLinesOnly !== null && Number(ch.line_count || 0) > maxLinesOnly) return;
-      cast.engine = targetEngine;
-      cast.voice_mode = "sref";
-      cast.sref = `sref:${shared().randomIntSeed()}`;
-      count += 1;
+      targets.push({
+        character_id: cid,
+        gender: cast?.gender || "unknown",
+      });
     });
-    if (count === 0) {
+
+    if (targets.length === 0) {
       showBatchInfo("対象の未割当キャラクターはありませんでした。");
       return;
     }
-    showBatchInfo(`${count} キャラクターに ${targetEngine} のランダムシードを割り当てました。`);
-    scheduleSaveCast();
-    renderProjectSummary();
-    renderCharacters();
+
+    const mobBtn = $("btnBatchAssignRandomMobs");
+    const allBtn = $("btnBatchAssignRandomAll");
+    batchState.bulkAssignBusy = true;
+    if (mobBtn) mobBtn.disabled = true;
+    if (allBtn) allBtn.disabled = true;
+
+    try {
+      const temp = getGachaTemperature();
+      const res = await shared().apiJson("/api/batch/sref/assign-bulk", {
+        method: "POST",
+        body: JSON.stringify({
+          engine: targetEngine,
+          temperature: temp,
+          existing_srefs: collectProjectExistingSrefs(targetEngine),
+          targets,
+        }),
+      });
+      const assignments = res.assignments || {};
+      let count = 0;
+      Object.entries(assignments).forEach(([cid, info]) => {
+        const cast = batchState.castMap[cid];
+        if (!cast || isCastAssigned(cast)) return;
+        cast.engine = targetEngine;
+        cast.voice_mode = "sref";
+        cast.sref = info.sref;
+        batchState.gachaMeta[cid] = {
+          band: info.band,
+          min_distance: info.min_distance,
+          temperature: info.temperature,
+          sref: info.sref,
+        };
+        count += 1;
+      });
+      showBatchInfo(
+        `${count} キャラクターに ${targetEngine}（性別対応・声被り防止 / ?t=${temp.toFixed(2)}）でランダムSrefを割り当てました（既存の割当済みキャラは保持）。`
+      );
+      scheduleSaveCast();
+      renderProjectSummary();
+      renderCharacters();
+    } catch (err) {
+      showBatchError(`一括ランダムSref割当エラー: ${err.message}`);
+    } finally {
+      batchState.bulkAssignBusy = false;
+      if (mobBtn) mobBtn.disabled = false;
+      if (allBtn) allBtn.disabled = false;
+    }
   }
 
   async function startBatchJob(overrideMode = null) {
@@ -1573,6 +1962,31 @@
       batchState.selectedCharIds.clear();
       renderCharacters();
     });
+
+    const tempInp = $("batchSrefGachaTemp");
+    if (tempInp) {
+      tempInp.value = batchState.gachaTemperature.toFixed(2);
+      tempInp.addEventListener("change", () => {
+        const val = getGachaTemperature();
+        try {
+          localStorage.setItem(GACHA_TEMP_STORAGE_KEY, val.toFixed(2));
+        } catch {
+          // ignore
+        }
+      });
+    }
+    const autoAudCb = $("batchGachaAutoAudition");
+    if (autoAudCb) {
+      autoAudCb.checked = batchState.gachaAutoAudition;
+      autoAudCb.addEventListener("change", (e) => {
+        batchState.gachaAutoAudition = Boolean(e.target.checked);
+        try {
+          localStorage.setItem(GACHA_AUTO_AUD_STORAGE_KEY, String(batchState.gachaAutoAudition));
+        } catch {
+          // ignore
+        }
+      });
+    }
 
     $("btnBatchApplyBulkEngine").addEventListener("click", applyBulkEngineSwitch);
     $("btnBatchAssignRandomMobs").addEventListener("click", () => assignRandomSrefToUnassigned(5));

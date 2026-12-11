@@ -62,6 +62,18 @@ from .ref_store import (
     restore_reference_from_library_item,
     save_uploaded_reference,
 )
+from .sref_prior import (
+    DEFAULT_GACHA_TEMPERATURE,
+    GENDER_BANDS,
+    MAX_GACHA_TEMPERATURE,
+    MEASURED_BAND_F0_HZ,
+    MIN_GACHA_TEMPERATURE,
+    clamp_gacha_temperature,
+    pick_diverse_contrast_sref,
+    pick_diverse_sref,
+    pick_diverse_srefs_bulk,
+    resolve_gguf_path_for_engine,
+)
 from .temp_store import cleanup_old_temp, wav_path_for
 
 ensure_runtime_dirs()
@@ -166,6 +178,27 @@ class BatchBrowseFileBody(BaseModel):
     initial_path: str | None = None
     project_dir: str | None = None
     engine: EngineId = "v4.1-sref"
+
+
+class SrefBulkTarget(BaseModel):
+    character_id: str
+    gender: Literal["male", "female", "unknown"] = "unknown"
+
+
+class BatchSrefBulkAssignBody(BaseModel):
+    engine: Literal["v4.1-sref", "v5-sref"] = "v4.1-sref"
+    temperature: float = DEFAULT_GACHA_TEMPERATURE
+    existing_srefs: list[str] = Field(default_factory=list)
+    targets: list[SrefBulkTarget] = Field(default_factory=list)
+
+
+class BatchSrefGachaOneBody(BaseModel):
+    engine: Literal["v4.1-sref", "v5-sref"] = "v4.1-sref"
+    gender: Literal["male", "female", "unknown"] = "unknown"
+    mode: Literal["standard", "contrast"] = "standard"
+    temperature: float = DEFAULT_GACHA_TEMPERATURE
+    existing_srefs: list[str] = Field(default_factory=list)
+    exclude_srefs: list[str] = Field(default_factory=list)
 
 
 @app.get("/api/config")
@@ -581,6 +614,78 @@ def api_batch_project_cast(body: BatchCastSaveBody) -> dict[str, Any]:
             "characters": saved["characters"],
             "ref_wav_warnings": ref_wav_warnings,
         }
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/batch/sref-bands")
+def api_batch_sref_bands() -> dict[str, Any]:
+    engines: dict[str, Any] = {}
+    for eng in ("v4.1-sref", "v5-sref"):
+        try:
+            gguf = resolve_gguf_path_for_engine(eng)
+            available = gguf.is_file()
+        except Exception:
+            available = False
+        engines[eng] = {
+            "available": available,
+            "bands": {g: list(bs) for g, bs in GENDER_BANDS[eng].items()},
+            "measured_f0_hz": MEASURED_BAND_F0_HZ.get(eng, {}),
+        }
+    return {
+        "default_temperature": DEFAULT_GACHA_TEMPERATURE,
+        "min_temperature": MIN_GACHA_TEMPERATURE,
+        "max_temperature": MAX_GACHA_TEMPERATURE,
+        "engines": engines,
+    }
+
+
+@app.post("/api/batch/sref/assign-bulk")
+def api_batch_sref_assign_bulk(body: BatchSrefBulkAssignBody) -> dict[str, Any]:
+    try:
+        temp = clamp_gacha_temperature(body.temperature)
+        targets = [{"character_id": t.character_id, "gender": t.gender} for t in body.targets]
+        assignments = pick_diverse_srefs_bulk(
+            engine=body.engine,
+            targets=targets,
+            temperature=temp,
+            existing_srefs=body.existing_srefs,
+        )
+        return {
+            "engine": body.engine,
+            "temperature": temp,
+            "assignments": assignments,
+        }
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/batch/sref/gacha-one")
+def api_batch_sref_gacha_one(body: BatchSrefGachaOneBody) -> dict[str, Any]:
+    try:
+        if body.mode == "contrast":
+            return pick_diverse_contrast_sref(
+                engine=body.engine,
+                gender=body.gender,
+                temperature=body.temperature,
+                existing_srefs=body.existing_srefs,
+                exclude_srefs=body.exclude_srefs,
+            )
+        return pick_diverse_sref(
+            engine=body.engine,
+            gender=body.gender,
+            temperature=body.temperature,
+            existing_srefs=body.existing_srefs,
+            exclude_srefs=body.exclude_srefs,
+        )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:

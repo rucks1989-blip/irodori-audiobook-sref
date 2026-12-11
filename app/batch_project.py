@@ -21,13 +21,115 @@ WARNINGS_FILENAME = "batch_warnings.json"
 VALID_ENGINES = ("v4.1-sref", "v5-sref", "v5-small")
 VALID_VOICE_MODES = ("unassigned", "library", "sref", "file", "voice_caption")
 VALID_LIBRARY_USE_MODES = ("auto", "sref", "wav", "voice_caption")
+VALID_CAST_GENDERS = ("male", "female", "unknown")
 
 
 def _is_sref_engine(engine: str | None) -> bool:
     return engine in ("v4.1-sref", "v5-sref")
 
+
 _WIN_FORBIDDEN_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _SPEAKER_EMBED_SUFFIX = ".speaker.safetensors"
+
+_NEUTRAL_COMPOUND_RE = re.compile(
+    r"(?:老若男女|男女|男声女声|女装|男装|兄弟|姉妹|父母|祖父母|母国|母校|母音|(?i:(?:author|illustrator)\s+of\s+[^.\n]+)|『[^』]*』|「[^」]*」)"
+)
+_OTHER_RELATION_RE = re.compile(
+    r"(?:母|お母さん|ママ|父|お父さん|パパ|娘|息子|彼女|彼|妻|夫|姉|妹|兄|弟|女の子|男の子|女性|男性|女|男)(?:の|に|を|と|へ|から|宅|が)"
+)
+
+_MALE_CUE_RE = re.compile(
+    r"(?:男性医師|男子生徒|男性型|中年男性|男性|優男|青年|少年|おじいさん|おじさん|おっさん|お兄さん|お父さん|老爺|紳士|旦那|ご主人様|国王|王子|王様|インキュバス|オジサン|男|兄|弟|父|夫|彼(?!女|ら)|俺)"
+)
+_FEMALE_CUE_RE = re.compile(
+    r"(?:女性教師|女子生徒|女性型|中年女性|女性|お嬢様|お姉さん|お母さん|おばあさん|おばさん|女の子|少女|老婆|老女|魔女|小娘|ウェイトレス|メイド|シスター|サキュバス|女王|王女|奥さん|受付嬢|彼女|女|姉|妹|母|ママ|妻|娘|姫|嬢)"
+)
+_SELF_ROLE_MALE_RE = re.compile(
+    r"(?:男性医師|男子生徒|男性型淫魔|中年男性|若い男|屈強な男|の男|の男性|優男|青年|少年|おじいさん|おじさん|おっさん|老爺|紳士|インキュバス)(?:[。、・（(]|です|だ|$)"
+)
+_SELF_ROLE_FEMALE_RE = re.compile(
+    r"(?:女性教師|女子生徒|女性型|中年女性|の女|の女性|少女|老婆|老女|お嬢様|お姉さん|お母さん|おばあさん|おばさん|魔女|小娘|ウェイトレス|メイド|サキュバス|の妻|の母)(?:[。、・（(]|です|だ|$)"
+)
+
+
+def _normalize_gender_token(val: Any) -> str | None:
+    s = str(val or "").strip().lower()
+    if not s:
+        return None
+    if s in ("male", "m", "man", "boy", "男", "男性"):
+        return "male"
+    if s in ("female", "f", "woman", "girl", "女", "女性"):
+        return "female"
+    if s in ("unknown", "other", "none", "neutral", "不明", "その他"):
+        return "unknown"
+    return None
+
+
+def _score_gender_text(text: str, *, mask_relations: bool = False) -> tuple[bool, bool]:
+    if not text:
+        return False, False
+    cleaned = _NEUTRAL_COMPOUND_RE.sub(" ", text)
+    if mask_relations:
+        cleaned = _OTHER_RELATION_RE.sub(" ", cleaned)
+    has_male = bool(_MALE_CUE_RE.search(cleaned))
+    has_female = bool(_FEMALE_CUE_RE.search(cleaned))
+    return has_male, has_female
+
+
+def infer_character_gender(char_entry: dict[str, Any] | None) -> str:
+    """Heuristically infer 'male' | 'female' | 'unknown' from character metadata."""
+    if not isinstance(char_entry, dict):
+        return "unknown"
+
+    # 1. Explicit gender field (characters.json / voice_profile)
+    explicit = _normalize_gender_token(char_entry.get("gender"))
+    if explicit is None and isinstance(char_entry.get("voice_profile"), dict):
+        explicit = _normalize_gender_token(char_entry["voice_profile"].get("gender"))
+    if explicit is not None:
+        return explicit
+
+    # 2. Display name strong cues
+    display_name = str(char_entry.get("display_name") or "").strip()
+    nm_male, nm_female = _score_gender_text(display_name, mask_relations=False)
+    if nm_male and not nm_female:
+        return "male"
+    if nm_female and not nm_male:
+        return "female"
+
+    # 3. casting_hint first sentence (most reliable self-description)
+    hint = str(char_entry.get("casting_hint") or "").strip()
+    first_sentence = re.split(r"[。\n]", hint, maxsplit=1)[0].strip() if hint else ""
+    if first_sentence:
+        cleaned_first = _NEUTRAL_COMPOUND_RE.sub(" ", first_sentence)
+        sr_m = bool(_SELF_ROLE_MALE_RE.search(cleaned_first))
+        sr_f = bool(_SELF_ROLE_FEMALE_RE.search(cleaned_first))
+        if sr_m and not sr_f:
+            return "male"
+        if sr_f and not sr_m:
+            return "female"
+
+        fs_m, fs_f = _score_gender_text(first_sentence, mask_relations=True)
+        if fs_m and not fs_f:
+            return "male"
+        if fs_f and not fs_m:
+            return "female"
+
+    # 4. Remaining casting_hint + aliases
+    aliases = " ".join(str(a or "") for a in (char_entry.get("aliases") or []))
+    al_m, al_f = _score_gender_text(aliases, mask_relations=True)
+    if al_m and not al_f:
+        return "male"
+    if al_f and not al_m:
+        return "female"
+
+    if hint:
+        h_m, h_f = _score_gender_text(hint, mask_relations=True)
+        if h_m and not h_f:
+            return "male"
+        if h_f and not h_m:
+            return "female"
+
+    return "unknown"
 
 
 def resolve_project_dir(raw_path: str) -> Path:
@@ -110,9 +212,11 @@ def _clamp_speed(val: Any) -> float:
 
 
 def default_char_cast_from_binding(char_entry: dict[str, Any]) -> dict[str, Any]:
+    inferred_gender = infer_character_gender(char_entry)
     cast: dict[str, Any] = {
         "engine": "v4.1-sref",
         "voice_mode": "unassigned",
+        "gender": inferred_gender,
         "library_item_id": None,
         "library_use_mode": "auto",
         "sref": "",
@@ -163,13 +267,17 @@ def default_char_cast_from_binding(char_entry: dict[str, Any]) -> dict[str, Any]
     elif vb_engine in ("v4.1-sref", "v5-sref"):
         cast["engine"] = vb_engine
 
-    return normalize_cast_entry(cast)
+    return normalize_cast_entry(cast, fallback_gender=inferred_gender)
 
 
-def normalize_cast_entry(raw: dict[str, Any] | None) -> dict[str, Any]:
+def normalize_cast_entry(
+    raw: dict[str, Any] | None, *, fallback_gender: str = "unknown"
+) -> dict[str, Any]:
     src = raw if isinstance(raw, dict) else {}
     engine = src.get("engine") if src.get("engine") in VALID_ENGINES else "v4.1-sref"
     voice_mode = src.get("voice_mode") if src.get("voice_mode") in VALID_VOICE_MODES else "unassigned"
+    fb_gender = fallback_gender if fallback_gender in VALID_CAST_GENDERS else "unknown"
+    gender = src.get("gender") if src.get("gender") in VALID_CAST_GENDERS else fb_gender
     lib_use_mode = (
         src.get("library_use_mode")
         if src.get("library_use_mode") in VALID_LIBRARY_USE_MODES
@@ -188,6 +296,7 @@ def normalize_cast_entry(raw: dict[str, Any] | None) -> dict[str, Any]:
     return {
         "engine": engine,
         "voice_mode": voice_mode,
+        "gender": gender,
         "library_item_id": library_item_id,
         "library_use_mode": lib_use_mode,
         "sref": sref,
@@ -241,8 +350,11 @@ def load_or_init_cast(
         cid = str(ch.get("character_id") or "").strip()
         if not cid:
             continue
+        inferred_gender = infer_character_gender(ch)
         if cid in saved_chars and isinstance(saved_chars[cid], dict):
-            merged_chars[cid] = normalize_cast_entry(saved_chars[cid])
+            merged_chars[cid] = normalize_cast_entry(
+                saved_chars[cid], fallback_gender=inferred_gender
+            )
         else:
             merged_chars[cid] = default_char_cast_from_binding(ch)
 
@@ -357,6 +469,16 @@ def _pick_sample_lines(items: list[dict[str, Any]], limit: int = 20) -> list[dic
                 picked.append(items[i])
                 seen_idx.add(i)
             if len(picked) >= limit:
+                break
+    # Ensure at least one medium-length line (15..45 chars) is present for audition convenience
+    has_medium = any(15 <= len(str(x.get("text") or "").strip()) <= 45 for x in picked)
+    if not has_medium:
+        for i, item in enumerate(items):
+            if 15 <= len(str(item.get("text") or "").strip()) <= 45 and i not in seen_idx:
+                if len(picked) >= limit:
+                    picked[-1] = item
+                else:
+                    picked.append(item)
                 break
     return picked[:limit]
 

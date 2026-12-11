@@ -165,6 +165,10 @@
                 <input type="range" id="srefBlendTemp" min="0.2" max="1.6" step="0.05" value="0.9" />
               </div>
             </div>
+            <div class="blend-hint-row">
+              <span class="hint">※ 負の重みで引き算ブレンド可（目安: 1.30 と -0.30、-0.50 未満は破綻注意）</span>
+              <span id="blendWeightSumBadge" class="blend-weight-sum">合計: 1.00</span>
+            </div>
           </div>
 
           <!-- 連続ガチャ -->
@@ -505,6 +509,14 @@
               <option value="v4.1-sref">v4.1-Sref</option>
               <option value="v5-sref">v5-Sref</option>
             </select>
+            <label class="bulk-temp-label" title="ガチャ・一括割当の温度 ?t=（1.00 は ?t= なし、既定 1.25）">
+              <span>温度 ?t=</span>
+              <input type="number" id="batchSrefGachaTemp" min="1.00" max="1.45" step="0.05" value="1.25" />
+            </label>
+            <label class="checkbox-label bulk-auto-audition-label" title="🎲 性別ガチャ押下後に選択中セリフで自動1行試聴する">
+              <input type="checkbox" id="batchGachaAutoAudition" checked />
+              <span>ガチャ後すぐ1行試聴</span>
+            </label>
             <button type="button" class="btn btn-secondary btn-xs" id="btnBatchAssignRandomMobs">🎲 未割当モブ(5行以下)にランダムSref割当</button>
             <button type="button" class="btn btn-ghost btn-xs" id="btnBatchAssignRandomAll">🎲 全未割当にランダムSref割当</button>
           </div>
