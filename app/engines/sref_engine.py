@@ -11,17 +11,24 @@ import time
 import uuid
 from collections import deque
 from pathlib import Path
+import shutil
 from typing import Any, Literal
 
 import httpx
 import numpy as np
 import soundfile as sf
 
-from ..config import AppConfig, SrefConfig, V5SrefConfig, resolve_app_path
+from ..config import TEMP_VOICE_CACHE_DIR, AppConfig, SrefConfig, V5SrefConfig, resolve_app_path
 from ..process_guard import (
     assign_child_to_kill_on_exit_job,
     register_excluded_pid,
     unregister_excluded_pid,
+)
+from ..ref_store import (
+    expected_generation_for_engine,
+    inspect_voice_gguf,
+    normalize_model_generation,
+    read_speaker_sidecar_meta,
 )
 from ..sref_preprocess import (
     clean_ref_wav_bytes,
@@ -68,6 +75,7 @@ class SrefEngine:
         self._log_thread: threading.Thread | None = None
         self._supported_options: set[str] = set()
         self._registered_voices: set[str] = set()
+        self._voice_convert_lock = threading.Lock()
         self._ref_clean_cache: dict[tuple[str, int, int, float, float, float], tuple[bytes, str, float]] = {}
         self._last_error: str | None = None
         atexit.register(self.unload)
@@ -361,6 +369,214 @@ class SrefEngine:
         self._registered_voices.add(voice_name)
         return voice_name
 
+    def _model_cache_fingerprint(self, gguf_path: Path) -> str:
+        st = gguf_path.stat()
+        raw = f"{gguf_path.name}:{st.st_size}:{st.st_mtime_ns}".encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()[:12]
+
+    def _voice_cache_path(self, gguf_path: Path, embed_sha256: str) -> Path:
+        TEMP_VOICE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        fp = self._model_cache_fingerprint(gguf_path)
+        return TEMP_VOICE_CACHE_DIR / f"{self.engine_id}_{fp}_{embed_sha256[:24]}.voice.gguf"
+
+    def _format_voice_convert_error(self, detail: str, embed_path: Path) -> str:
+        raw = (detail or "").strip()
+        lower = raw.lower()
+        sidecar = read_speaker_sidecar_meta(embed_path)
+        sidecar_gen = (
+            normalize_model_generation(sidecar.get("model_generation"))
+            if sidecar and sidecar.get("model_generation")
+            else None
+        )
+        expected_gen = expected_generation_for_engine(self.engine_id)
+        gen_note = ""
+        if sidecar_gen and expected_gen and sidecar_gen != expected_gen:
+            gen_note = f"（メタ情報: {sidecar_gen} 系用 / 選択中: {self._display_name()}）"
+
+        if "values a token" in lower or "speaker condition" in lower:
+            return (
+                f".speaker.safetensors の埋め込み次元が現在のモデル（{self._display_name()}）と一致しません{gen_note}。"
+                f"対応世代の .speaker.safetensors を使用してください。（詳細: {raw}）"
+            )
+        if "not float32" in lower:
+            return (
+                ".speaker.safetensors の 'speaker_embedding' は float32 (F32) 形式である必要があります。"
+                f"（詳細: {raw}）"
+            )
+        if "no tensor speaker_embedding" in lower or "not a speaker-inversion embedding" in lower:
+            return (
+                f".speaker.safetensors の形式が不正です（'speaker_embedding' テンソルを確認してください）。"
+                f"（詳細: {raw}）"
+            )
+        return (
+            f"{self._display_name()} 向けの .speaker.safetensors → .voice.gguf 変換に失敗しました{gen_note}: "
+            f"{raw or 'unknown error'}"
+        )
+
+    def _convert_speaker_embed_to_voice_gguf(
+        self, cfg: AppConfig, embed_path: str, sha256_hint: str | None
+    ) -> tuple[bytes, str, bool, Path]:
+        src = Path(embed_path)
+        if not src.is_file():
+            raise FileNotFoundError(f"参照 .speaker.safetensors ファイルが見つかりません: {src}")
+        ok, err = self.is_installed(cfg)
+        if not ok:
+            raise RuntimeError(err or "speech.cpp or GGUF is not installed")
+
+        speech_bin = self._speech_bin(cfg)
+        gguf_path = self._gguf_path(cfg)
+        embed_sha256 = sha256_hint or hashlib.sha256(src.read_bytes()).hexdigest()
+        cache_path = self._voice_cache_path(gguf_path, embed_sha256)
+
+        with self._voice_convert_lock:
+            if cache_path.is_file() and cache_path.stat().st_size >= 24:
+                cached = cache_path.read_bytes()
+                if cached[:4] == b"GGUF":
+                    return cached, embed_sha256, True, cache_path
+                cache_path.unlink(missing_ok=True)
+
+            staged_input: Path | None = None
+            tmp_out = TEMP_VOICE_CACHE_DIR / f".{cache_path.stem}.{uuid.uuid4().hex[:8]}.tmp.gguf"
+            try:
+                input_for_cli = src
+                if not src.name.endswith(".speaker.safetensors"):
+                    staged_input = TEMP_VOICE_CACHE_DIR / f".stage_{uuid.uuid4().hex[:10]}.speaker.safetensors"
+                    shutil.copy2(src, staged_input)
+                    input_for_cli = staged_input
+
+                cmd = [
+                    str(speech_bin),
+                    "voice",
+                    str(gguf_path),
+                    str(input_for_cli),
+                    str(tmp_out),
+                    "--device",
+                    "cpu",
+                ]
+                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                res = subprocess.run(
+                    cmd,
+                    cwd=str(speech_bin.parent),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=60,
+                    creationflags=creationflags,
+                    check=False,
+                )
+                if res.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size < 24:
+                    detail = (res.stderr or res.stdout or f"exit={res.returncode}").strip()
+                    raise ValueError(self._format_voice_convert_error(detail, src))
+
+                gguf_bytes = tmp_out.read_bytes()
+                if gguf_bytes[:4] != b"GGUF":
+                    raise ValueError(
+                        self._format_voice_convert_error("出力ファイルが有効な GGUF ではありません。", src)
+                    )
+                if len(gguf_bytes) > SREF_MAX_WAV_BYTES:
+                    mb = len(gguf_bytes) / (1024 * 1024)
+                    raise ValueError(
+                        f"変換後の .voice.gguf サイズ（{mb:.1f}MB）が speech.cpp の上限（25MB）を超えています。"
+                    )
+                tmp_out.replace(cache_path)
+                return gguf_bytes, embed_sha256, False, cache_path
+            finally:
+                tmp_out.unlink(missing_ok=True)
+                if staged_input is not None:
+                    staged_input.unlink(missing_ok=True)
+
+    def _prepare_voice_gguf_for_sref(
+        self, cfg: AppConfig, req: GenerateRequestData
+    ) -> tuple[bytes | None, str, str, bool | None]:
+        if req.ref_kind == "speaker_embed":
+            if not req.ref_path:
+                raise FileNotFoundError("参照 .speaker.safetensors ファイルが見つかりません。")
+            src = Path(req.ref_path)
+            if not src.is_file():
+                raise FileNotFoundError(f"参照 .speaker.safetensors ファイルが見つかりません: {src}")
+            if req.ref_sha256:
+                voice_name = f"emb_{req.ref_sha256[:16]}"
+                gguf_path = self._gguf_path(cfg)
+                if gguf_path.is_file():
+                    cache_path = self._voice_cache_path(gguf_path, req.ref_sha256)
+                    if (
+                        voice_name in self._registered_voices
+                        and cache_path.is_file()
+                        and cache_path.stat().st_size >= 24
+                    ):
+                        return None, voice_name, req.ref_sha256, True
+            gguf_bytes, digest, cache_hit, _ = self._convert_speaker_embed_to_voice_gguf(
+                cfg, req.ref_path, req.ref_sha256
+            )
+            voice_name = f"emb_{digest[:16]}"
+            if voice_name in self._registered_voices:
+                return None, voice_name, digest, cache_hit
+            return gguf_bytes, voice_name, digest, cache_hit
+
+        if req.ref_kind == "voice_gguf":
+            if not req.ref_path:
+                raise FileNotFoundError("参照 .voice.gguf ファイルが見つかりません。")
+            path = Path(req.ref_path)
+            if not path.is_file():
+                raise FileNotFoundError(f"参照 .voice.gguf ファイルが見つかりません: {path}")
+            inspect_voice_gguf(path)
+            size_bytes = path.stat().st_size
+            if size_bytes > SREF_MAX_WAV_BYTES:
+                mb = size_bytes / (1024 * 1024)
+                raise ValueError(
+                    f".voice.gguf ファイルサイズ（{mb:.1f}MB）が speech.cpp の上限（25MB）を超えています。"
+                )
+            if req.ref_sha256:
+                voice_name = f"vgg_{req.ref_sha256[:16]}"
+                if voice_name in self._registered_voices:
+                    return None, voice_name, req.ref_sha256, None
+            raw_bytes = path.read_bytes()
+            digest = req.ref_sha256 or hashlib.sha256(raw_bytes).hexdigest()
+            voice_name = f"vgg_{digest[:16]}"
+            if voice_name in self._registered_voices:
+                return None, voice_name, digest, None
+            return raw_bytes, voice_name, digest, None
+
+        raise ValueError(f"Unsupported ref_kind for voice GGUF preparation: {req.ref_kind}")
+
+    def _ensure_voice_gguf_registered(
+        self, voice_name: str, gguf_bytes: bytes, source_filename: str
+    ) -> str:
+        assert self._port is not None
+        if voice_name in self._registered_voices:
+            return voice_name
+
+        url = f"http://{self._host}:{self._port}/speech/voices"
+        resp = httpx.post(
+            url,
+            data={"task": "synthesis", "name": voice_name},
+            files={"file": (source_filename, gguf_bytes, "application/octet-stream")},
+            timeout=60.0,
+        )
+        if resp.status_code != 200:
+            detail = resp.text
+            try:
+                err_json = resp.json()
+                detail = err_json.get("error", {}).get("message") or detail
+            except Exception:
+                pass
+            lower = detail.lower()
+            if "already a voice" in lower:
+                self._registered_voices.add(voice_name)
+                return voice_name
+            if "was made of an embedding for the model" in lower or "was made with the codec" in lower:
+                raise ValueError(
+                    f"この .voice.gguf は別世代/別モデル向けに作成されているため {self._display_name()} では使用できません。"
+                    f"元の .speaker.safetensors を指定するか、対応モデルへ切り替えてください。（詳細: {detail}）"
+                )
+            if resp.status_code < 500:
+                raise ValueError(f"speech.cpp への話者ファイル登録に失敗しました: {detail}")
+            raise RuntimeError(f"speech.cpp error ({resp.status_code}): {detail}")
+
+        self._registered_voices.add(voice_name)
+        return voice_name
+
     @staticmethod
     def _draw_distinct_seed(exclude: set[int]) -> int:
         rng = random.SystemRandom()
@@ -382,6 +598,8 @@ class SrefEngine:
         base_payload: dict[str, Any],
         ref_wav_bytes: bytes | None,
         ref_effective_sha: str | None,
+        ref_voice_bytes: bytes | None = None,
+        ref_voice_name: str | None = None,
         attempt_idx: int,
         strategy: str,
     ) -> dict[str, Any]:
@@ -420,6 +638,24 @@ class SrefEngine:
                         assert ref_wav_bytes is not None
                         piece_payload["voice"] = self._ensure_wav_voice_registered(
                             req.ref_path, ref_wav_bytes, ref_effective_sha
+                        )
+                elif req.ref_kind in ("speaker_embed", "voice_gguf"):
+                    assert ref_voice_name is not None
+                    if ref_voice_name in self._registered_voices:
+                        piece_payload["voice"] = ref_voice_name
+                    else:
+                        if ref_voice_bytes is None:
+                            ref_voice_bytes, ref_voice_name, ref_effective_sha, _ = (
+                                self._prepare_voice_gguf_for_sref(cfg, req)
+                            )
+                        assert ref_voice_bytes is not None
+                        src_label = (
+                            f"{Path(req.ref_path).stem}.voice.gguf"
+                            if req.ref_path
+                            else f"{ref_voice_name}.voice.gguf"
+                        )
+                        piece_payload["voice"] = self._ensure_voice_gguf_registered(
+                            ref_voice_name, ref_voice_bytes, src_label
                         )
                 url = f"http://{self._host}:{self._port}/v1/audio/speech"
                 try:
@@ -502,6 +738,8 @@ class SrefEngine:
             "strategy": strategy,
             "ref_wav_bytes": ref_wav_bytes,
             "ref_effective_sha": ref_effective_sha,
+            "ref_voice_bytes": ref_voice_bytes,
+            "ref_voice_name": ref_voice_name,
         }
 
     def generate(self, cfg: AppConfig, req: GenerateRequestData) -> GenerateResultData:
@@ -509,14 +747,11 @@ class SrefEngine:
         if not text:
             raise ValueError("テストセリフを入力してください。")
 
-        if req.ref_kind == "speaker_embed":
-            raise ValueError(
-                f"{self._display_name()} (speech.cpp) モードでは .speaker.safetensors 読み込みに非対応です。"
-                "v5-Small (PyTorch) モードに切り替えて使用してください。"
-            )
-
         ref_wav_bytes: bytes | None = None
         ref_effective_sha: str | None = None
+        ref_voice_bytes: bytes | None = None
+        ref_voice_name: str | None = None
+        voice_gguf_cache_hit: bool | None = None
         sref: str | None = None
         if req.ref_kind == "wav":
             if not req.ref_path:
@@ -524,6 +759,13 @@ class SrefEngine:
             ref_wav_bytes, ref_effective_sha = self._prepare_wav_for_sref(
                 cfg, req.ref_path, req.ref_sha256
             )
+        elif req.ref_kind in ("speaker_embed", "voice_gguf"):
+            (
+                ref_voice_bytes,
+                ref_voice_name,
+                ref_effective_sha,
+                voice_gguf_cache_hit,
+            ) = self._prepare_voice_gguf_for_sref(cfg, req)
         else:
             sref = (req.sref or "").strip()
             if not sref:
@@ -668,11 +910,15 @@ class SrefEngine:
             base_payload=base_payload,
             ref_wav_bytes=ref_wav_bytes,
             ref_effective_sha=ref_effective_sha,
+            ref_voice_bytes=ref_voice_bytes,
+            ref_voice_name=ref_voice_name,
             attempt_idx=0,
             strategy="initial",
         )
-        ref_wav_bytes = attempt0["ref_wav_bytes"]
-        ref_effective_sha = attempt0["ref_effective_sha"]
+        ref_wav_bytes = attempt0.get("ref_wav_bytes", ref_wav_bytes)
+        ref_effective_sha = attempt0.get("ref_effective_sha", ref_effective_sha)
+        ref_voice_bytes = attempt0.get("ref_voice_bytes", ref_voice_bytes)
+        ref_voice_name = attempt0.get("ref_voice_name", ref_voice_name)
 
         best = attempt0
         used_seeds: set[int] = set()
@@ -700,6 +946,8 @@ class SrefEngine:
                 base_payload=base_payload,
                 ref_wav_bytes=ref_wav_bytes,
                 ref_effective_sha=ref_effective_sha,
+                ref_voice_bytes=ref_voice_bytes,
+                ref_voice_name=ref_voice_name,
                 attempt_idx=1,
                 strategy="new_seed",
             )
@@ -736,6 +984,8 @@ class SrefEngine:
                 base_payload=base_payload,
                 ref_wav_bytes=ref_wav_bytes,
                 ref_effective_sha=ref_effective_sha,
+                ref_voice_bytes=ref_voice_bytes,
+                ref_voice_name=ref_voice_name,
                 attempt_idx=2,
                 strategy=r2_strategy,
             )
@@ -772,6 +1022,10 @@ class SrefEngine:
         used_params["tail_retry_strategies"] = retry_strategies
         used_params["tail_retry_adopted_attempt"] = best["attempt_idx"]
         used_params["tail_cut_suspect"] = bool(best["tail_info"]["is_tail_cut"])
+        if req.ref_kind == "speaker_embed" and voice_gguf_cache_hit is not None:
+            used_params["voice_gguf_cache_hit"] = bool(voice_gguf_cache_hit)
+        if req.ref_kind in ("speaker_embed", "voice_gguf") and ref_voice_name:
+            used_params["voice_name"] = ref_voice_name
 
         gen_id = uuid.uuid4().hex[:14]
         target_path = Path(req.output_path) if req.output_path else None
@@ -803,7 +1057,7 @@ class SrefEngine:
                     "ref_filename": req.ref_filename,
                     "ref_source": req.ref_source,
                     "ref_library_id": req.ref_library_id,
-                    "ref_sha256": req.ref_sha256,
+                    "ref_sha256": ref_effective_sha or req.ref_sha256,
                     "ref_temp_path": req.ref_path,
                     "params": used_params,
                     "sample_rate": int(sr),

@@ -15,6 +15,7 @@ GGUF_DIR = MODELS_DIR / "gguf"
 BIN_DIR = ROOT_DIR / "bin"
 TEMP_DIR = ROOT_DIR / "temp"
 TEMP_REFS_DIR = TEMP_DIR / "_refs"
+TEMP_VOICE_CACHE_DIR = TEMP_DIR / "_voice_cache"
 LIBRARY_DIR = ROOT_DIR / "library"
 LIBRARY_REFS_DIR = LIBRARY_DIR / "_refs"
 FRONTEND_DIR = ROOT_DIR / "frontend"
@@ -127,7 +128,7 @@ class AppConfig(BaseModel):
 def ensure_runtime_dirs() -> None:
     os.environ["HF_HOME"] = str(HF_CACHE_DIR)
     os.environ["HUGGINGFACE_HUB_CACHE"] = str(HF_CACHE_DIR / "hub")
-    for d in (MODELS_DIR, HF_CACHE_DIR, GGUF_DIR, BIN_DIR, TEMP_DIR, TEMP_REFS_DIR, LIBRARY_DIR, LIBRARY_REFS_DIR):
+    for d in (MODELS_DIR, HF_CACHE_DIR, GGUF_DIR, BIN_DIR, TEMP_DIR, TEMP_REFS_DIR, TEMP_VOICE_CACHE_DIR, LIBRARY_DIR, LIBRARY_REFS_DIR):
         d.mkdir(parents=True, exist_ok=True)
     for gender in ("male", "female", "other"):
         (LIBRARY_DIR / gender).mkdir(parents=True, exist_ok=True)

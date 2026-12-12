@@ -120,6 +120,11 @@ class V5Engine:
                 raise ValueError("Speaker Inversion ファイルは .speaker.safetensors 拡張子である必要があります。")
             ref_embed = req.ref_path
             voice_caption = None
+        elif req.ref_kind == "voice_gguf":
+            raise ValueError(
+                ".voice.gguf は v5-Sref / v4.1-Sref (speech.cpp) 専用です。"
+                "v5-Small (PyTorch) では .speaker.safetensors または .wav を使用してください。"
+            )
         else:
             voice_caption = (req.voice_caption or "").strip() or None
 

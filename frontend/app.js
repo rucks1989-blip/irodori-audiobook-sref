@@ -103,19 +103,85 @@
     }
   }
 
+  function detectClientRefGeneration(ref) {
+    if (!ref) return null;
+    const rawGen = String(ref.model_generation || "").trim().toLowerCase();
+    if (rawGen.includes("v5")) return "v5";
+    if (rawGen.includes("v4")) return "v4.1";
+    const vm = String(ref.voice_model || "").trim().toLowerCase();
+    if (vm.includes("v5")) return "v5";
+    if (vm.includes("v4")) return "v4.1";
+    const fname = String(ref.filename || "").trim().toLowerCase();
+    if (/(?:^|[^a-z0-9])v5(?:[^0-9]|$)/.test(fname)) return "v5";
+    if (/(?:^|[^a-z0-9])v4(?:\.\d+)?(?:[^0-9]|$)/.test(fname)) return "v4.1";
+    return null;
+  }
+
+  function expectedGenForEngine(engine) {
+    if (engine === "v5-small" || engine === "v5-sref") return "v5";
+    if (engine === "v4.1-sref") return "v4.1";
+    return null;
+  }
+
   function getRefCompatibilityIssue() {
-    if (!isSrefEngine(state.engine) || state.voiceInputMode !== "ref_file" || !state.refFile) {
+    if (state.voiceInputMode !== "ref_file" || !state.refFile) {
       return null;
     }
-    const engLabel = state.engine === "v5-sref" ? "v5-Sref" : "v4.1-Sref";
-    if (state.refFile.kind === "speaker_embed") {
-      return {
-        blocked: true,
-        message:
-          `${engLabel} (speech.cpp) モードは .speaker.safetensors 読み込みに非対応です（v5-Small モード専用）。`,
-      };
+    const kind = state.refFile.kind;
+    if (state.engine === "v5-small") {
+      if (kind === "voice_gguf") {
+        return {
+          blocked: true,
+          suggestV5: false,
+          message:
+            "v5-Small (PyTorch) モードは .voice.gguf に非対応です。v5-Sref / v4.1-Sref に切り替えるか、.speaker.safetensors / .wav を使用してください。",
+        };
+      }
+      if (kind === "speaker_embed") {
+        const detected = detectClientRefGeneration(state.refFile);
+        if (detected && detected !== "v5") {
+          return {
+            blocked: false,
+            suggestV5: false,
+            message: `⚠ 世代違いの可能性があります（検出: ${detected} 系用 / 選択中: v5-Small）。`,
+          };
+        }
+      }
+      return null;
     }
-    if (state.refFile.kind === "wav") {
+
+    const engLabel = state.engine === "v5-sref" ? "v5-Sref" : "v4.1-Sref";
+    const expectedGen = expectedGenForEngine(state.engine);
+    if (kind === "speaker_embed") {
+      if (typeof state.refFile.speaker_dim === "number" && state.refFile.speaker_dim !== 768) {
+        return {
+          blocked: true,
+          suggestV5: false,
+          message: `この .speaker.safetensors の埋め込み次元（dim=${state.refFile.speaker_dim}）は ${engLabel}（要求 dim=768）と一致しません。`,
+        };
+      }
+      const detected = detectClientRefGeneration(state.refFile);
+      if (detected && expectedGen && detected !== expectedGen) {
+        return {
+          blocked: false,
+          suggestV5: false,
+          message: `⚠ 世代違いの可能性があります（検出: ${detected} 系用 / 選択中: ${engLabel}）。別世代の .speaker.safetensors は正常に発話できない場合があります。`,
+        };
+      }
+      return null;
+    }
+    if (kind === "voice_gguf") {
+      const detected = detectClientRefGeneration(state.refFile);
+      if (detected && expectedGen && detected !== expectedGen) {
+        return {
+          blocked: false,
+          suggestV5: false,
+          message: `⚠ この .voice.gguf は ${detected} 系モデル向けとして作成されており、${engLabel} ではモデル不一致エラーになる可能性があります。`,
+        };
+      }
+      return null;
+    }
+    if (kind === "wav") {
       const dur = state.refFile.duration_sec;
       const sizeBytes = state.refFile.size_bytes;
       const maxSec = state.engine === "v5-sref" ? SREF_V5_MAX_WAV_SECONDS : SREF_V4_MAX_WAV_SECONDS;
@@ -130,12 +196,14 @@
       if (reasons.length > 0) {
         return {
           blocked: true,
+          suggestV5: true,
           message: `このWAVは speech.cpp (${engLabel}) の上限を超えています（${reasons.join(" / ")}）。${Math.round(maxSec)}秒・25MB以内のWAVを使用するか、v5-Small モードへ切り替えてください。`,
         };
       }
       if (state.engine === "v5-sref" && typeof dur === "number" && dur > SREF_V4_MAX_WAV_SECONDS) {
         return {
           blocked: false,
+          suggestV5: false,
           message: `このWAVは ${dur.toFixed(1)}秒（30秒超）です。v5-Sref では上限（120秒・25MB）内のためそのまま生成できます（推奨は5〜30秒前後）。`,
         };
       }
@@ -162,7 +230,8 @@
     }
 
     loadedCard.classList.remove("hidden");
-    $("refKindBadge").textContent = ref.kind === "wav" ? "WAV" : "Speaker Embed";
+    $("refKindBadge").textContent =
+      ref.kind === "wav" ? "WAV" : ref.kind === "voice_gguf" ? "Voice GGUF" : "Speaker Embed";
     $("refSourceBadge").textContent = ref.source === "library" ? "声ライブラリ" : "アップロード";
     $("refFileName").textContent = ref.filename || "-";
 
@@ -186,9 +255,23 @@
       } else {
         audioWrap.classList.add("hidden");
       }
+    } else if (ref.kind === "voice_gguf") {
+      const shapePart =
+        typeof ref.num_tokens === "number"
+          ? `tokens=${ref.num_tokens} / dim=${ref.speaker_dim}`
+          : `frames=${ref.latent_frames ?? "-"} / dim=${ref.latent_dim ?? "-"}`;
+      const genPart = ref.model_generation ? ` / gen=${ref.model_generation}` : "";
+      $("refFileMeta").textContent = `source=${ref.voice_source || "-"} / ${shapePart}${genPart}`;
+      if (silenceWarnEl) {
+        silenceWarnEl.classList.add("hidden");
+        silenceWarnEl.textContent = "";
+      }
+      audioWrap.classList.add("hidden");
+      audioEl.removeAttribute("src");
     } else {
+      const genPart = ref.model_generation ? ` / gen=${ref.model_generation}` : "";
       $("refFileMeta").textContent =
-        `tokens=${ref.num_tokens} / dim=${ref.speaker_dim} / dtype=${ref.dtype || "-"}`;
+        `tokens=${ref.num_tokens} / dim=${ref.speaker_dim} / dtype=${ref.dtype || "-"}${genPart}`;
       if (silenceWarnEl) {
         silenceWarnEl.classList.add("hidden");
         silenceWarnEl.textContent = "";
@@ -223,7 +306,7 @@
     }
 
     $("voiceHint").textContent = isRef
-      ? "参照用の .wav または .speaker.safetensors で声質を固定し、下の Style やセリフを変えて生成できます。"
+      ? "参照用の .wav / .speaker.safetensors / .voice.gguf で声質を固定し、下の Style やセリフを変えて生成できます。"
       : isV5
       ? "性別タブと属性チップから Voice Caption の下書きを自動合成できます（直接編集も可能）。"
       : isV5Sref
@@ -231,10 +314,10 @@
       : "シード値（sref:12345）やブレンド、連続ガチャで声質を指定します。";
 
     $("refEngineNotice").textContent = isV5
-      ? "v5-Small モード: .wav（ボイスクローン）と .speaker.safetensors（Speaker Inversion）の両方に対応しています。"
+      ? "v5-Small モード: .wav（ボイスクローン）と .speaker.safetensors（Speaker Inversion）に対応しています。"
       : isV5Sref
-      ? "v5-Sref (speech.cpp) モード: .wav（120秒以内・25MB以内、推奨5〜30秒）に対応しています。.speaker.safetensors は v5-Small モード専用です。"
-      : "v4.1-Sref (speech.cpp) モード: .wav（30秒以内・25MB以内）のみ対応しています。.speaker.safetensors は v5-Small モード専用です。";
+      ? "v5-Sref (speech.cpp) モード: .wav（120秒以内・25MB以内）、.speaker.safetensors（自動変換キャッシュ対応）、.voice.gguf に対応しています。"
+      : "v4.1-Sref (speech.cpp) モード: .wav（30秒以内・25MB以内）、.speaker.safetensors（v4.1系用・自動変換キャッシュ対応）、.voice.gguf に対応しています。";
 
     document.querySelectorAll(".v5-only-param").forEach((el) => {
       el.classList.toggle("hidden", !isV5);
@@ -253,7 +336,7 @@
     if (compat) {
       $("refCompatWarningText").textContent = compat.message;
       $("refCompatWarning").classList.remove("hidden");
-      $("btnSwitchToV5FromRef").classList.toggle("hidden", !compat.blocked);
+      $("btnSwitchToV5FromRef").classList.toggle("hidden", !Boolean(compat.suggestV5));
     } else {
       $("refCompatWarning").classList.add("hidden");
       $("refCompatWarningText").textContent = "";
@@ -309,8 +392,14 @@
     if (!file) return;
     showError(null);
     const lower = (file.name || "").toLowerCase();
-    if (!lower.endsWith(".wav") && !lower.endsWith(".speaker.safetensors")) {
-      showError("対応している参照ファイル形式は .wav または .speaker.safetensors のみです。");
+    if (
+      !lower.endsWith(".wav") &&
+      !lower.endsWith(".speaker.safetensors") &&
+      !lower.endsWith(".voice.gguf")
+    ) {
+      showError(
+        "対応している参照ファイル形式は .wav / .speaker.safetensors / .voice.gguf のみです。"
+      );
       return;
     }
 
@@ -741,7 +830,7 @@
     $("saveFeedback").textContent = "";
     if (!$("saveName").value.trim()) {
       if (data.ref_filename) {
-        const stem = data.ref_filename.replace(/\.(speaker\.safetensors|wav)$/i, "");
+        const stem = data.ref_filename.replace(/\.(speaker\.safetensors|voice\.gguf|wav)$/i, "");
         $("saveName").value = `${stem}_clone`;
       } else if (isSrefEngine(data.engine) && data.sref) {
         const prefix = data.engine === "v5-sref" ? "v5_" : "";
@@ -758,7 +847,7 @@
     const isRef = state.voiceInputMode === "ref_file";
     if (isRef) {
       if (!state.refFile) {
-        showError("参照ファイル（.wav または .speaker.safetensors）を選択してください。");
+        showError("参照ファイル（.wav / .speaker.safetensors / .voice.gguf）を選択してください。");
         return;
       }
       const compat = getRefCompatibilityIssue();
@@ -974,9 +1063,17 @@
           ? `参照WAV: ${item.ref_filename || "-"}`
           : item.ref_kind === "speaker_embed"
           ? `参照Embed: ${item.ref_filename || "-"}`
+          : item.ref_kind === "voice_gguf"
+          ? `参照Voice GGUF: ${item.ref_filename || "-"}`
           : isSrefEngine(item.engine)
           ? `sref: ${item.sref || "-"}`
           : `Voice: ${item.voice_caption || "（未指定）"}`;
+      const refKindBadge =
+        item.ref_kind === "wav"
+          ? "参照WAV"
+          : item.ref_kind === "voice_gguf"
+          ? "参照Voice"
+          : "参照Embed";
       const styleSummary = item.style_caption ? ` | Style: ${item.style_caption}` : "";
       const srefEntries =
         isSrefEngine(item.engine) && item.sref ? extractSeedsFromSref(item.sref) : [];
@@ -988,7 +1085,7 @@
             <div class="lib-badges">
               <span class="tag-badge ${genderClass}">${genderLabel}</span>
               <span class="tag-badge tag-engine">${escapeHtml(item.engine)}</span>
-              ${item.ref_kind ? `<span class="tag-badge">${item.ref_kind === "wav" ? "参照WAV" : "参照Embed"}</span>` : ""}
+              ${item.ref_kind ? `<span class="tag-badge">${refKindBadge}</span>` : ""}
               <span class="tag-badge">${item.duration_sec}s / ${item.sample_rate}Hz</span>
             </div>
           </div>
@@ -1034,7 +1131,11 @@
           syncGenderUi();
         }
 
-        if (item.ref_kind === "wav" || item.ref_kind === "speaker_embed") {
+        if (
+          item.ref_kind === "wav" ||
+          item.ref_kind === "speaker_embed" ||
+          item.ref_kind === "voice_gguf"
+        ) {
           state.voiceInputMode = "ref_file";
           syncEngineUi();
           try {

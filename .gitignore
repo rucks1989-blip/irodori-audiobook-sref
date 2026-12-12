@@ -27,6 +27,10 @@ koe_seed_cast.json
 *.tmp
 *.json.tmp
 
+# Speaker embeddings & converted voice GGUF files
+*.speaker.safetensors
+*.voice.gguf
+
 # OS artifacts
 Thumbs.db
 .DS_Store

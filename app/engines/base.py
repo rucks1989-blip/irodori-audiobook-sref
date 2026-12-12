@@ -5,7 +5,7 @@ from typing import Any, Literal
 
 EngineId = Literal["v5-small", "v4.1-sref", "v5-sref"]
 GenderId = Literal["male", "female", "other"]
-RefKind = Literal["wav", "speaker_embed"]
+RefKind = Literal["wav", "speaker_embed", "voice_gguf"]
 
 
 @dataclass

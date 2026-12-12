@@ -7,8 +7,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .config import LIBRARY_REFS_DIR
 from .engines.base import EngineId, GenerateRequestData, RefKind
 from .library_store import get_library_item
+from .ref_store import (
+    build_generation_mismatch_warning,
+    expected_generation_for_engine,
+    inspect_voice_gguf,
+)
 from .sref_preprocess import inspect_ref_wav_silences
 
 CAST_FILENAME = "koe_seed_cast.json"
@@ -30,6 +36,7 @@ def _is_sref_engine(engine: str | None) -> bool:
 
 _WIN_FORBIDDEN_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _SPEAKER_EMBED_SUFFIX = ".speaker.safetensors"
+_VOICE_GGUF_SUFFIX = ".voice.gguf"
 
 _NEUTRAL_COMPOUND_RE = re.compile(
     r"(?:老若男女|男女|男声女声|女装|男装|兄弟|姉妹|父母|祖父母|母国|母校|母音|(?i:(?:author|illustrator)\s+of\s+[^.\n]+)|『[^』]*』|「[^」]*」)"
@@ -243,7 +250,7 @@ def default_char_cast_from_binding(char_entry: dict[str, Any]) -> dict[str, Any]
         cast["playback_speed"] = _clamp_speed(vb.get("playback_speed"))
 
     if speaker_st:
-        cast["engine"] = "v5-small"
+        cast["engine"] = vb_engine if vb_engine in VALID_ENGINES else "v5-small"
         cast["voice_mode"] = "file"
         cast["ref_path"] = speaker_st
     elif ref_wav:
@@ -321,7 +328,7 @@ def is_cast_entry_assigned(entry: dict[str, Any] | None) -> bool:
         ref_path = (entry.get("ref_path") or "").strip()
         if not ref_path:
             return False
-        if _is_sref_engine(engine) and ref_path.lower().endswith(_SPEAKER_EMBED_SUFFIX):
+        if engine == "v5-small" and ref_path.lower().endswith(_VOICE_GGUF_SUFFIX):
             return False
         return True
     if mode == "voice_caption":
@@ -718,33 +725,91 @@ def _resolve_ref_path(raw_path: str, project_dir: Path) -> Path:
     return p
 
 
+def _resolve_library_persisted_ref(item: dict[str, Any]) -> Path | None:
+    ref_saved_file = item.get("ref_saved_file")
+    if ref_saved_file:
+        candidate = LIBRARY_REFS_DIR / Path(str(ref_saved_file)).name
+        if candidate.is_file():
+            return candidate
+    if item.get("ref_saved_path"):
+        try:
+            candidate = Path(str(item["ref_saved_path"])).resolve()
+            candidate.relative_to(LIBRARY_REFS_DIR.resolve())
+            if candidate.is_file():
+                return candidate
+        except Exception:
+            pass
+    return None
+
+
 def inspect_cast_ref_wav_warning(
     cast_entry: dict[str, Any] | None, project_dir: Path
 ) -> dict[str, Any] | None:
     if not isinstance(cast_entry, dict):
         return None
     norm = normalize_cast_entry(cast_entry)
+    engine = norm["engine"]
     mode = norm["voice_mode"]
     wav_path: Path | None = None
     try:
         if mode == "file":
             raw_p = (norm.get("ref_path") or "").strip()
-            if raw_p.lower().endswith(".wav"):
+            lower_p = raw_p.lower()
+            if lower_p.endswith(".wav"):
                 wav_path = _resolve_ref_path(raw_p, project_dir)
+            elif lower_p.endswith(_SPEAKER_EMBED_SUFFIX):
+                fpath = _resolve_ref_path(raw_p, project_dir)
+                warn = build_generation_mismatch_warning(
+                    engine,
+                    ref_kind="speaker_embed",
+                    path=fpath,
+                    filename=fpath.name,
+                )
+                if warn:
+                    return {"max_internal_silence_sec": None, "warning": warn}
+                return None
+            elif lower_p.endswith(_VOICE_GGUF_SUFFIX):
+                fpath = _resolve_ref_path(raw_p, project_dir)
+                info = inspect_voice_gguf(fpath)
+                warn = build_generation_mismatch_warning(
+                    engine,
+                    ref_kind="voice_gguf",
+                    path=fpath,
+                    filename=fpath.name,
+                    voice_model=info.get("voice_model"),
+                )
+                if warn:
+                    return {"max_internal_silence_sec": None, "warning": warn}
+                return None
         elif mode == "library" and norm.get("library_item_id"):
             item = get_library_item(str(norm["library_item_id"]))
             use_mode = norm.get("library_use_mode") or "auto"
             item_sref = str(item.get("sref") or "").strip()
-            uses_sref = _is_sref_engine(norm["engine"]) and (
+            uses_sref = _is_sref_engine(engine) and (
                 use_mode == "sref"
                 or (
                     use_mode == "auto"
                     and item_sref
                     and not item.get("ref_kind")
-                    and item.get("engine") == norm["engine"]
+                    and item.get("engine") == engine
                 )
             )
             if not uses_sref:
+                if use_mode == "auto" and item.get("ref_kind") == "speaker_embed":
+                    persisted = _resolve_library_persisted_ref(item)
+                    if persisted is not None and (
+                        expected_generation_for_engine(item.get("engine"))
+                        == expected_generation_for_engine(engine)
+                    ):
+                        return None
+                if (
+                    use_mode == "auto"
+                    and item.get("ref_kind") == "voice_gguf"
+                    and _is_sref_engine(engine)
+                    and item.get("engine") == engine
+                ):
+                    if _resolve_library_persisted_ref(item) is not None:
+                        return None
                 cand = Path(str(item.get("wav_path") or ""))
                 if cand.is_file():
                     wav_path = cand
@@ -816,6 +881,51 @@ def resolve_cast_to_request(
                     params=params,
                 )
 
+            if use_mode == "auto" and item.get("ref_kind") == "speaker_embed":
+                persisted = _resolve_library_persisted_ref(item)
+                if persisted is not None and (
+                    expected_generation_for_engine(item.get("engine"))
+                    == expected_generation_for_engine(engine)
+                ):
+                    digest = _file_sha256(persisted, sha256_cache)
+                    return GenerateRequestData(
+                        engine=engine,
+                        text=clean_text,
+                        style_caption=style_caption,
+                        ref_path=str(persisted),
+                        ref_kind="speaker_embed",
+                        ref_filename=str(item.get("ref_filename") or persisted.name),
+                        ref_source="library",
+                        ref_library_id=lib_id,
+                        ref_sha256=digest,
+                        output_path=output_path,
+                        line_type=line_type,
+                        params=params,
+                    )
+
+            if (
+                use_mode == "auto"
+                and item.get("ref_kind") == "voice_gguf"
+                and item.get("engine") == engine
+            ):
+                persisted = _resolve_library_persisted_ref(item)
+                if persisted is not None:
+                    digest = _file_sha256(persisted, sha256_cache)
+                    return GenerateRequestData(
+                        engine=engine,
+                        text=clean_text,
+                        style_caption=style_caption,
+                        ref_path=str(persisted),
+                        ref_kind="voice_gguf",
+                        ref_filename=str(item.get("ref_filename") or persisted.name),
+                        ref_source="library",
+                        ref_library_id=lib_id,
+                        ref_sha256=digest,
+                        output_path=output_path,
+                        line_type=line_type,
+                        params=params,
+                    )
+
             if not item_wav.is_file():
                 raise FileNotFoundError(f"ライブラリWAVが見つかりません: {item_wav}")
             digest = _file_sha256(item_wav, sha256_cache)
@@ -835,6 +945,27 @@ def resolve_cast_to_request(
             )
 
         # engine == "v5-small"
+        if use_mode == "auto" and item.get("ref_kind") == "speaker_embed":
+            persisted = _resolve_library_persisted_ref(item)
+            if persisted is not None and (
+                expected_generation_for_engine(item.get("engine")) == "v5"
+            ):
+                digest = _file_sha256(persisted, sha256_cache)
+                return GenerateRequestData(
+                    engine="v5-small",
+                    text=clean_text,
+                    style_caption=style_caption,
+                    ref_path=str(persisted),
+                    ref_kind="speaker_embed",
+                    ref_filename=str(item.get("ref_filename") or persisted.name),
+                    ref_source="library",
+                    ref_library_id=lib_id,
+                    ref_sha256=digest,
+                    output_path=output_path,
+                    line_type=line_type,
+                    params=params,
+                )
+
         if use_mode == "voice_caption" and item_vc:
             return GenerateRequestData(
                 engine="v5-small",
@@ -886,16 +1017,20 @@ def resolve_cast_to_request(
         lower = fpath.name.lower()
         ref_kind: RefKind
         if lower.endswith(_SPEAKER_EMBED_SUFFIX):
-            if engine != "v5-small":
-                raise ValueError(
-                    ".speaker.safetensors は v5-Small エンジン専用です。エンジンを v5-Small に切り替えてください。"
-                )
             ref_kind = "speaker_embed"
+        elif lower.endswith(_VOICE_GGUF_SUFFIX):
+            if engine == "v5-small":
+                raise ValueError(
+                    ".voice.gguf は v5-Sref / v4.1-Sref 専用です。エンジンを切り替えるか .speaker.safetensors を指定してください。"
+                )
+            ref_kind = "voice_gguf"
         elif lower.endswith(".wav"):
             ref_kind = "wav"
         else:
-            raise ValueError("対応している参照ファイル形式は .wav または .speaker.safetensors のみです。")
-        digest = _file_sha256(fpath, sha256_cache) if ref_kind == "wav" else None
+            raise ValueError(
+                "対応している参照ファイル形式は .wav / .speaker.safetensors / .voice.gguf のみです。"
+            )
+        digest = _file_sha256(fpath, sha256_cache)
         return GenerateRequestData(
             engine=engine,
             text=clean_text,

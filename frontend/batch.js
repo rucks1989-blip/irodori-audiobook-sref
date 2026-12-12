@@ -233,7 +233,7 @@
     if (cast.voice_mode === "file") {
       const rp = (cast.ref_path || "").trim();
       if (!rp) return false;
-      if (isSrefEngine(cast.engine) && rp.toLowerCase().endsWith(".speaker.safetensors")) {
+      if (cast.engine === "v5-small" && rp.toLowerCase().endsWith(".voice.gguf")) {
         return false;
       }
       return true;
@@ -577,15 +577,42 @@
     if (isSrefEngine(item.engine) && item.sref && !item.ref_kind) {
       return `[Sref/${g}/${item.engine}] ${item.name}${memoSuffix} — ${item.sref}`;
     }
+    if (item.ref_kind === "speaker_embed") {
+      return `[Embed/${g}/${item.engine}] ${item.name}${memoSuffix} (${item.ref_filename || item.duration_sec + "s"})`;
+    }
+    if (item.ref_kind === "voice_gguf") {
+      return `[Voice/${g}/${item.engine}] ${item.name}${memoSuffix} (${item.ref_filename || item.duration_sec + "s"})`;
+    }
     return `[WAV/${g}/${item.engine}] ${item.name}${memoSuffix} (${item.duration_sec}s)`;
+  }
+
+  function expectedGenForEngine(engine) {
+    if (engine === "v5-small" || engine === "v5-sref") return "v5";
+    if (engine === "v4.1-sref") return "v4.1";
+    return null;
   }
 
   function describeLibraryResolution(cast, libItems) {
     if (cast.voice_mode !== "library" || !cast.library_item_id) return "";
     const item = libItems.find((x) => x.id === cast.library_item_id);
     if (!item) return `ライブラリID不明: ${cast.library_item_id}`;
+    const useMode = cast.library_use_mode || "auto";
+    if (useMode === "auto" && item.ref_kind === "speaker_embed" && item.ref_saved_file) {
+      if (expectedGenForEngine(item.engine) === expectedGenForEngine(cast.engine)) {
+        return `適用Embed: ${item.ref_filename || item.ref_saved_file}`;
+      }
+      return `適用WAV参照（別世代EmbedのためWAV使用）: ${item.wav_file}`;
+    }
+    if (
+      useMode === "auto" &&
+      item.ref_kind === "voice_gguf" &&
+      item.ref_saved_file &&
+      isSrefEngine(cast.engine) &&
+      item.engine === cast.engine
+    ) {
+      return `適用Voice GGUF: ${item.ref_filename || item.ref_saved_file}`;
+    }
     if (isSrefEngine(cast.engine)) {
-      const useMode = cast.library_use_mode || "auto";
       const hasSref = Boolean((item.sref || "").trim()) && !item.ref_kind;
       if (useMode === "sref") {
         return item.sref ? `適用Sref: ${item.sref}` : `適用WAV: ${item.wav_file}`;
@@ -656,7 +683,7 @@
             ["unassigned", "未割当"],
             ["library", "声ライブラリから選択"],
             ["sref", "Sref 直接指定"],
-            ["file", "WAVパス直接指定"],
+            ["file", "ファイルパス (.wav / .safetensors / .voice.gguf)"],
           ];
       if (!allowedModes.some(([m]) => m === cast.voice_mode)) {
         cast.voice_mode = "unassigned";
@@ -721,8 +748,8 @@
         const ph = isV5
           ? "例: C:\\voices\\char.wav または .speaker.safetensors"
           : cast.engine === "v5-sref"
-          ? "例: C:\\voices\\char.wav（120秒・25MB以内）"
-          : "例: C:\\voices\\char.wav（30秒・25MB以内）";
+          ? "例: C:\\voices\\char.wav / .speaker.safetensors / .voice.gguf"
+          : "例: C:\\voices\\char.wav（30秒以内） / .speaker.safetensors / .voice.gguf";
         voiceInputHtml = `
           <div class="input-with-btn">
             <input type="text" class="char-file-input" value="${esc(cast.ref_path || "")}" placeholder="${ph}" />
@@ -1290,7 +1317,7 @@
       (cast.voice_mode === "library" && cast.library_item_id)
     ) {
       const ok = confirm(
-        `「${ch.display_name}」は現在 ${cast.voice_mode === "library" ? "声ライブラリ" : "WAVファイル"} が設定されています。\n` +
+        `「${ch.display_name}」は現在 ${cast.voice_mode === "library" ? "声ライブラリ" : "参照ファイル"} が設定されています。\n` +
           `Sref 直接指定へ切り替えて ${gachaLabel} を実行しますか？（↩ 戻る で元に戻せます）`
       );
       if (!ok) return;

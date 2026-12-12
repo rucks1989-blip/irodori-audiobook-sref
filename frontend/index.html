@@ -214,12 +214,12 @@
           <div id="refEngineNotice" class="ref-engine-notice"></div>
 
           <div id="refDropzone" class="ref-dropzone" tabindex="0" role="button" aria-label="参照ファイルを選択またはドロップ">
-            <input type="file" id="refFileInput" accept=".wav,.safetensors" class="hidden" />
+            <input type="file" id="refFileInput" accept=".wav,.safetensors,.gguf" class="hidden" />
             <div class="ref-dropzone-text">
-              <strong>.wav</strong> または <strong>.speaker.safetensors</strong> をここにドラッグ＆ドロップ
+              <strong>.wav</strong> / <strong>.speaker.safetensors</strong> / <strong>.voice.gguf</strong> をここにドラッグ＆ドロップ
             </div>
-            <div class="hint">※ どちらか1つを排他選択（新しいファイルを読み込むと上書きされます）</div>
-            <button type="button" class="btn btn-secondary btn-sm" id="btnPickRefFile">ファイルを選択（.wav / .speaker.safetensors）</button>
+            <div class="hint">※ いずれか1つを排他選択（新しいファイルを読み込むと上書きされます）</div>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnPickRefFile">ファイルを選択（.wav / .speaker.safetensors / .voice.gguf）</button>
           </div>
 
           <div id="refCompatWarning" class="alert alert-warn hidden">

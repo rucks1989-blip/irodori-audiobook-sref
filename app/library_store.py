@@ -125,7 +125,12 @@ def _persist_reference_file(
     if not src.is_file():
         return None
     digest = ref_sha256 or hashlib.sha256(src.read_bytes()).hexdigest()
-    suffix = ".wav" if ref_kind == "wav" else ".speaker.safetensors"
+    if ref_kind == "wav":
+        suffix = ".wav"
+    elif ref_kind == "speaker_embed":
+        suffix = ".speaker.safetensors"
+    else:
+        suffix = ".voice.gguf"
     LIBRARY_REFS_DIR.mkdir(parents=True, exist_ok=True)
     dst = LIBRARY_REFS_DIR / f"{digest}{suffix}"
     if not dst.exists():
@@ -173,7 +178,7 @@ def save_to_library(
     ref_saved_file: str | None = None
     ref_saved_path: str | None = None
 
-    if ref_kind in ("wav", "speaker_embed") and ref_source == "upload" and ref_temp_path:
+    if ref_kind in ("wav", "speaker_embed", "voice_gguf") and ref_source == "upload" and ref_temp_path:
         persisted = _persist_reference_file(str(ref_temp_path), str(ref_kind), ref_sha256)
         if persisted is not None:
             dst_ref, digest = persisted

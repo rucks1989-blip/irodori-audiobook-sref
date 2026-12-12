@@ -1,6 +1,6 @@
 # irodori-audiobook-sref (`koe-seed`)
 
-> **English Summary:** A Windows-focused local Web UI voice studio and long-form audiobook batch generator for **Irodori-TTS** (`v4.1-Sref` and `v5-Sref` via `speech.cpp` 0.15.1, plus `v5-Small` via PyTorch). Features Sref gacha & blending, a tagged voice library, non-destructive character casting (`koe_seed_cast.json`), resumable batch synthesis with tail-cutoff auto-retry guard, and chapter-aware WAV/M4A merging with per-character speed scaling.
+> **English Summary:** A Windows-focused local Web UI voice studio and long-form audiobook batch generator for **Irodori-TTS** (`v4.1-Sref` and `v5-Sref` via `speech.cpp` 0.15.1, plus `v5-Small` via PyTorch). Features Sref gacha & blending, auto-cached `.speaker.safetensors` / `.voice.gguf` support across Sref engines, a tagged voice library, non-destructive character casting (`koe_seed_cast.json`), resumable batch synthesis with tail-cutoff auto-retry guard, and chapter-aware WAV/M4A merging with per-character speed scaling.
 
 ---
 
@@ -11,14 +11,14 @@
 ### 対応エンジン
 | エンジン | バックエンド | 特徴・主な用途 |
 | --- | --- | --- |
-| **v4.1-Sref** | `speech.cpp` (`sref` ブランチ / GGUF) | Sref シード／ブレンド対応、最大 30 秒・25MB 以内の WAV 参照に対応 |
-| **v5-Sref** | `speech.cpp` (`sref` ブランチ / GGUF) | v5 世代 Sref シード／ブレンド対応、最大 120 秒・25MB 以内の WAV 参照・`<whisper>` 等タグ対応 |
+| **v4.1-Sref** | `speech.cpp` (`sref` ブランチ / GGUF) | Sref シード／ブレンド対応、最大 30 秒・25MB 以内の WAV 参照、`.speaker.safetensors`（自動変換キャッシュ）・`.voice.gguf` に対応 |
+| **v5-Sref** | `speech.cpp` (`sref` ブランチ / GGUF) | v5 世代 Sref シード／ブレンド対応、最大 120 秒・25MB 以内の WAV 参照・`<whisper>` 等タグ、`.speaker.safetensors`（自動変換キャッシュ）・`.voice.gguf` に対応 |
 | **v5-Small** | PyTorch (`Aratako/Irodori-TTS-v5-Small`) | 参照 WAV・`.speaker.safetensors`・`Voice Caption` に対応 |
 
 ### 主な機能
 - **声づくりスタジオ**
   - **Sref ガチャ＆ブレンド**：ランダム Sref シードの一括試聴、および複数シードの重み付きブレンド（例：`sref:256:0.5,4096:0.5?t=0.9`）。重みは **`-1.0〜2.0` の負の重み（引き算ブレンド）** にも対応し、合計重み（`Σw`）のリアルタイム表示とゼロ和防止チェックを備えています。
-  - **多様な参照入力**：参照 WAV ファイル、`.speaker.safetensors`（`v5-Small` 専用）、`Voice Caption`（`v5-Small` 専用）、`Style Caption`（演技指示）。
+  - **多様な参照入力**：参照 WAV ファイル、Speaker Inversion 学習済み `.speaker.safetensors`（`v5-Small`・`v5-Sref`・`v4.1-Sref` 全エンジン対応。`Sref` 系では裏側で `speech.exe voice` により `.voice.gguf` へ自動変換して `temp/_voice_cache/` にキャッシュし、2回目以降は変換ゼロ＆サーバー再起動なしで高速推論）、変換済み `.voice.gguf`（`v5-Sref` / `v4.1-Sref`）、`Voice Caption`（`v5-Small` 専用）、`Style Caption`（`instructions`・演技指示、速度・ステップ数など既存パラメータと併用可能）。
   - **メモ付き声キープ（声ライブラリ）**：気に入った声を `library/` に性別・お気に入り・メモ付きで保存し、後から復元・バッチ割当が可能。
 - **長編オーディオブック向けバッチ生成**
   - **非破壊プロジェクト管理**：入力 JSON（`characters.json` / `lines.json`）は一切書き換えず、キャスティング設定を `koe_seed_cast.json` に独立保存。
@@ -99,7 +99,7 @@ copy vendor\speech.cpp\build-vulkan\speech.exe bin\speech.exe
 
 ### ステップ 1：声づくりスタジオで声を探す
 1. 上部ナビゲーションから使いたいエンジン（`v4.1-Sref` / `v5-Sref` / `v5-Small`）を選択します。
-2. Sref ガチャ（ランダム生成）や Sref ブレンド（`-1.0〜2.0` の負の重みによる引き算ブレンド対応・`Σw` リアルタイム表示付き）、または参照 WAV を指定してテストセリフを生成・試聴します。
+2. Sref ガチャ（ランダム生成）や Sref ブレンド（`-1.0〜2.0` の負の重みによる引き算ブレンド対応・`Σw` リアルタイム表示付き）、または参照ファイル（`.wav` / `.speaker.safetensors` / `.voice.gguf`）を指定してテストセリフを生成・試聴します。
 3. 気に入った声が見つかったら、**「声ライブラリに保存」** で名前・性別・メモを付けてキープします。
 
 ### ステップ 2：バッチ生成タブでプロジェクトを読み込む
@@ -109,7 +109,7 @@ copy vendor\speech.cpp\build-vulkan\speech.exe bin\speech.exe
 
 ### ステップ 3：キャスティングを行う
 1. 読込時に自動推定された各キャラの性別トグル（**`男 / 女 / 不明`**）を必要に応じて調整します。
-2. キャラクターごとに、エンジン・声指定方法（`声ライブラリ` / `Sref` / `WAV・ファイル` / `Voice Caption`）・`Style Caption`・再生速度倍率を設定します。
+2. キャラクターごとに、エンジン・声指定方法（`声ライブラリ` / `Sref` / `ファイルパス (.wav / .speaker.safetensors / .voice.gguf)` / `Voice Caption`）・`Style Caption`・再生速度倍率を設定します。
 3. 登場行数の少ないモブキャラや未割当キャラは、一括バーの **温度 `?t=`**（既定 `1.25`、`1.00〜1.45`）を確認し、**「🎲 未割当モブ(5行以下)にランダムSref割当」** / **「🎲 全未割当にランダムSref割当」** で性別帯域に合った被りにくい Sref をまとめて割り当てられます（既存の割当済みキャラは維持されます）。
 4. 声を引き直したい場合は各キャラ行の **「🎲 性別ガチャ」** または **「⚡ 個性派ガチャ」** をクリックします（`ガチャ後すぐ1行試聴` ON 時は中尺代表セリフを自動生成＆再生）。前の声に戻したいときは **「↩ 戻る」** で再推論なしに復元でき、良い声はそのまま **「📌 キープ」** で声ライブラリへ保存できます。
 5. 設定したら **`💾 キャスティング保存`** を押します（`koe_seed_cast.json` に非破壊保存されます）。
@@ -239,8 +239,12 @@ copy vendor\speech.cpp\build-vulkan\speech.exe bin\speech.exe
    - `v4.1-Sref` は設定／バッチ画面の「文分割」で 3 モード（`off`：分割しない（既定）／`sentence`：句点ごとに分割／`long_110`：長文分割（110文字版））を選択できます（従来の `client_sentence_split` とも後方互換）。
    - **`long_110`（長文分割・110文字版）の仕様**：地の文（およびスタジオ単発生成）は 110 文字以下なら句点が複数あっても分割せず、110 文字を超える場合のみ 110 文字以内の文末記号（`。！？`）→ 読点（`、`）→ 110 文字強制分割の順でチャンク分割します。セリフは声質ブレ防止のため原則分割しませんが、v4 の 30 秒制限によるハルシネーションを防ぐため **120 文字を超える超長台詞のみ** 非常分割し、`koe_seed_output/batch_warnings.json` に記録します。
    - `v5-Sref` は長文・複文の連続読み上げに強い一方、`<whisper>...</whisper>` のようなスコープタグを途中で分割するとタグ構造が壊れるため、**スコープタグを含まない複文のみ自動分割（`auto_split_multi_sentence: true`）** する仕様になっています。
-4. **`.speaker.safetensors` は `v5-Small (PyTorch)` 専用です**
-   - `speech.cpp` を使う `v4.1-Sref` / `v5-Sref` では `.speaker.safetensors` ファイルを読み込めません（指定時はエラーになります）。`v5-Small` エンジンへ切り替えてご使用ください。
+4. **`v5-Sref` / `v4.1-Sref` での `.speaker.safetensors` / `.voice.gguf` 利用と世代一致の注意**
+   - 声づくりスタジオ・声ライブラリ・バッチ生成（キャラ割当・1行試聴・本番バッチ）のすべてで、`v5-Small (PyTorch)` だけでなく **`v5-Sref` / `v4.1-Sref`** でも学習済み `.speaker.safetensors`（および変換済み `.voice.gguf`）を利用できます。
+   - `.speaker.safetensors` を `v5-Sref` / `v4.1-Sref` へ渡すと、バックエンドが `bin\speech.exe voice` を自動実行して `.voice.gguf` へ変換し、`temp/_voice_cache/` に「モデル指紋＋ファイルハッシュ」キーでキャッシュします。2回目以降は変換ゼロでキャッシュを再利用し、`POST /speech/voices` 経由の動的登録により `speech.exe serve` の再起動なしで即推論できます。`instructions`（Style Caption）、速度（`duration_scale`）、ステップ数、`cfg_scale_speaker` 等の既存パラメータとも併用可能です。
+   - **世代一致の制約**：Speaker Inversion 埋め込みは **学習時のベースモデルと同一世代** でのみ利用できます（例：`v5-Small` で学習したファイル → `v5-Sref` / `v5-Small`、`v4.1-Small` で学習したファイル → `v4.1-Sref`）。別世代へ渡した場合は変換時またはロード時にエラーとなります。
+   - **サイドカー `*.speaker.meta.json` の任意参照**：`.speaker.safetensors` と同じフォルダに同名の `*.speaker.meta.json`（`model_generation` フィールド）がある場合、ファイル名判定とあわせて世代違いの事前警告表示に活用されます（無い場合もそのまま動作します）。
+   - なお、`.voice.gguf` 直接指定は `speech.cpp`（`v5-Sref` / `v4.1-Sref`）専用です（`v5-Small (PyTorch)` では `.speaker.safetensors` または `.wav` をご使用ください）。
 5. **引き算ブレンド（負の重み）の目安と注意点**
    - 引き算ブレンドで個性的な声を作る場合の重み目安は **`1.25〜1.35` と `-0.25〜-0.35`**（合計 `1.00` 前後）です（バッチ画面の「⚡ 個性派ガチャ」はこの範囲で同性バンド内ペアを選び、温度 `?t=` も破綻防止のため上限 `1.10` に自動抑制します）。
    - **`-0.50` 未満**の極端な負の重みを指定すると、潜在空間から大きく外れて声質が破綻・濁りやすくなります。

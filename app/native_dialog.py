@@ -209,10 +209,13 @@ def browse_file_dialog(
         default_title = "参照ファイルを選択（.wav / .speaker.safetensors）"
     else:
         filetypes = [
+            ["参照音声 / 話者ファイル", "*.wav *.safetensors *.gguf"],
             ["WAV ファイル", "*.wav"],
+            ["Speaker Inversion (*.speaker.safetensors)", "*.safetensors"],
+            ["speech.cpp Voice (*.voice.gguf)", "*.gguf"],
             ["すべてのファイル", "*.*"],
         ]
-        default_title = "参照 WAV ファイルを選択"
+        default_title = "参照ファイルを選択（.wav / .speaker.safetensors / .voice.gguf）"
 
     return _run_dialog_subprocess(
         {
