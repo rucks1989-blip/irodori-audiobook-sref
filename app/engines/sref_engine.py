@@ -880,6 +880,15 @@ class SrefEngine:
             )
             used_params["duration_scale"] = default_dur
 
+        voice_stable_requested = bool(p.get("voice_stable", False))
+        voice_stable_applied = False
+        if voice_stable_requested and (
+            not self._supported_options or "voice_stable" in self._supported_options
+        ):
+            base_payload["voice_stable"] = True
+            voice_stable_applied = True
+        used_params["voice_stable"] = voice_stable_applied
+
         keep_tail = (
             bool(p["keep_tail"])
             if "keep_tail" in p and p["keep_tail"] is not None

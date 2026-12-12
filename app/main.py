@@ -54,6 +54,11 @@ from .process_guard import (
     get_gpu_status,
     kill_processes,
 )
+from .project_inherit import (
+    apply_inherit_cast,
+    build_inherit_preview,
+    list_inherit_source_candidates,
+)
 from .ref_store import (
     cleanup_old_refs,
     create_reference_from_library,
@@ -138,6 +143,7 @@ class BatchProjectLoadBody(BaseModel):
 class BatchCastSaveBody(BaseModel):
     project_dir: str
     characters: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    voice_stable: dict[str, bool] | None = None
 
 
 class BatchPreviewLineBody(BaseModel):
@@ -147,6 +153,7 @@ class BatchPreviewLineBody(BaseModel):
     text: str
     line_id: str | None = None
     line_type: str | None = None
+    voice_stable: bool | None = None
 
 
 class BatchJobStartBody(BaseModel):
@@ -172,6 +179,24 @@ class BatchMergeBody(BaseModel):
 
 class BatchBrowseFolderBody(BaseModel):
     initial_dir: str | None = None
+    title: str | None = None
+
+
+class BatchProjectInheritPreviewBody(BaseModel):
+    project_dir: str
+    source_project_dir: str
+    max_candidates: int = Field(default=5, ge=1, le=20)
+
+
+class InheritApprovalItem(BaseModel):
+    target_character_id: str
+    source_character_id: str
+
+
+class BatchProjectInheritApplyBody(BaseModel):
+    project_dir: str
+    source_project_dir: str
+    approvals: list[InheritApprovalItem] = Field(default_factory=list)
 
 
 class BatchBrowseFileBody(BaseModel):
@@ -554,11 +579,13 @@ def api_batch_capabilities() -> dict[str, Any]:
 async def api_batch_browse_folder(body: BatchBrowseFolderBody) -> dict[str, Any]:
     cfg = load_config()
     try:
-        return await asyncio.to_thread(
-            browse_folder_dialog,
-            initial_dir=body.initial_dir,
-            recent_projects=cfg.recent_projects,
-        )
+        kwargs: dict[str, Any] = {
+            "initial_dir": body.initial_dir,
+            "recent_projects": cfg.recent_projects,
+        }
+        if body.title and body.title.strip():
+            kwargs["title"] = body.title.strip()
+        return await asyncio.to_thread(browse_folder_dialog, **kwargs)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -597,7 +624,7 @@ def api_batch_project_load(body: BatchProjectLoadBody) -> dict[str, Any]:
 def api_batch_project_cast(body: BatchCastSaveBody) -> dict[str, Any]:
     try:
         project_dir = resolve_project_dir(body.project_dir)
-        saved = save_cast(project_dir, body.characters)
+        saved = save_cast(project_dir, body.characters, voice_stable=body.voice_stable)
         assigned_count = sum(
             1 for v in saved["characters"].values() if is_cast_entry_assigned(v)
         )
@@ -610,10 +637,60 @@ def api_batch_project_cast(body: BatchCastSaveBody) -> dict[str, Any]:
             "saved": True,
             "cast_file": str(project_dir / "koe_seed_cast.json"),
             "updated_at": saved.get("updated_at"),
+            "voice_stable": saved.get("voice_stable"),
             "assigned_characters": assigned_count,
             "characters": saved["characters"],
             "ref_wav_warnings": ref_wav_warnings,
         }
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/batch/project/inherit-sources")
+def api_batch_project_inherit_sources(exclude_dir: str = Query(default="")) -> dict[str, Any]:
+    cfg = load_config()
+    sources = list_inherit_source_candidates(
+        exclude_dir.strip() or None,
+        cfg.recent_projects,
+    )
+    return {"sources": sources}
+
+
+@app.post("/api/batch/project/inherit-preview")
+def api_batch_project_inherit_preview(body: BatchProjectInheritPreviewBody) -> dict[str, Any]:
+    try:
+        target_dir = resolve_project_dir(body.project_dir)
+        source_dir = resolve_project_dir(body.source_project_dir)
+        return build_inherit_preview(
+            target_dir,
+            source_dir,
+            max_candidates=body.max_candidates,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/batch/project/inherit-apply")
+def api_batch_project_inherit_apply(body: BatchProjectInheritApplyBody) -> dict[str, Any]:
+    try:
+        target_dir = resolve_project_dir(body.project_dir)
+        source_dir = resolve_project_dir(body.source_project_dir)
+        approvals = [
+            {
+                "target_character_id": item.target_character_id,
+                "source_character_id": item.source_character_id,
+            }
+            for item in body.approvals
+        ]
+        return apply_inherit_cast(target_dir, source_dir, approvals)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -705,6 +782,8 @@ async def api_batch_preview_line(body: BatchPreviewLineBody) -> dict[str, Any]:
             output_path=None,
             line_type=body.line_type,
         )
+        if body.voice_stable is not None:
+            req.params["voice_stable"] = bool(body.voice_stable)
         res = await asyncio.to_thread(engine_manager.generate, req)
         return {
             "character_id": body.character_id,

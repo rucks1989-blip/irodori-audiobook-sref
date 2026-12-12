@@ -1,0 +1,434 @@
+diff --git a/include/speech.h b/include/speech.h
+index 5564c73..731aa7c 100644
+--- a/include/speech.h
++++ b/include/speech.h
+@@ -607,7 +607,12 @@ typedef enum speech_option {
+      * the speech goes on from that audio in its voice and way of speaking, as one with it. A model that takes it takes
+      * both or neither. Added in 4.6.
+      */
+-    SPEECH_OPT_ORIGINAL_TEXT = 84
++    SPEECH_OPT_ORIGINAL_TEXT = 84,
++    /**
++     * "voice_stable", a boolean: enables Irodori-TTS voice stabilization (early-step speaker attention bias,
++     * intermediate-step speaker CFG probe with early-abort seed retry, and decoded waveform glitch protection).
++     */
++    SPEECH_OPT_VOICE_STABLE = 85
+ } speech_option;
+ 
+ /** The type of an option's values, which names the setter that takes them. */
+diff --git a/src/api/speech.cpp b/src/api/speech.cpp
+index e3a1ad3..7a8388f 100644
+--- a/src/api/speech.cpp
++++ b/src/api/speech.cpp
+@@ -176,6 +176,7 @@ const OptionName vocabulary[] = {
+     {"cfg_scale_tag", SPEECH_TYPE_FLOAT},
+     {"cfg_min_t_tag", SPEECH_TYPE_FLOAT},
+     {"original_text", SPEECH_TYPE_STRING},
++    {"voice_stable", SPEECH_TYPE_BOOL},
+ };
+ constexpr size_t kOptions = sizeof vocabulary / sizeof vocabulary[0];
+ 
+diff --git a/src/engines/irodori-tts-engine.cpp b/src/engines/irodori-tts-engine.cpp
+index 47f9b03..b4488c3 100644
+--- a/src/engines/irodori-tts-engine.cpp
++++ b/src/engines/irodori-tts-engine.cpp
+@@ -117,6 +117,7 @@ private:
+         g.speaker_kv_scale = (float) values.number(SPEECH_OPT_SPEAKER_KV_SCALE);
+         g.speaker_kv_min_t = (float) values.number(SPEECH_OPT_SPEAKER_KV_MIN_T);
+         g.speaker_kv_layers = (int) values.integer(SPEECH_OPT_SPEAKER_KV_MAX_LAYERS);
++        g.voice_stable = values.boolean(SPEECH_OPT_VOICE_STABLE);
+         if (synth_.has_style()) {
+             g.caption = (float) values.number(SPEECH_OPT_CFG_SCALE_VOICE_CAPTION);
+             g.caption_min_t = values.number(SPEECH_OPT_CFG_MIN_T_VOICE_CAPTION);
+@@ -283,6 +284,7 @@ FamilyInfo describe_irodori_tts(const std::shared_ptr<const ModelFile> & file) {
+         });
+     }
+     if (m.boolean("irodori-tts.prefix_condition")) info.options.push_back({SPEECH_OPT_ORIGINAL_TEXT, false, true, std::string()});
++    if (rf) info.options.push_back({SPEECH_OPT_VOICE_STABLE, false, true, false});
+     const auto counter = std::make_shared<Lazy<TokenCounter>>(file);
+     info.count_tokens = [counter](const std::string & text) { return counter->get().count(text); };
+     return info;
+diff --git a/src/families/irodori-tts/dit.cpp b/src/families/irodori-tts/dit.cpp
+index ff6cdfa..aa4eaf5 100644
+--- a/src/families/irodori-tts/dit.cpp
++++ b/src/families/irodori-tts/dit.cpp
+@@ -41,7 +41,7 @@ std::vector<float> timestep_embedding(float t, int dim) {
+ 
+ ggml_tensor * Dit::build(Graph & g, const std::vector<float> & x_in, int frames, float t, float delta, const Conditions & c,
+                          const std::vector<Branch> & branch_list, const SpeakerScale & scale, std::vector<ggml_tensor *> * blocks,
+-                         ggml_tensor ** cond_out) const {
++                         ggml_tensor ** cond_out, float speaker_attention_bias) const {
+     ggml_context * ctx = g.ctx();
+     const Layers l{ctx, m_, eps_, attention_};
+     const int head_dim = dim_ / heads_, half = heads_ / 2;
+@@ -50,7 +50,8 @@ ggml_tensor * Dit::build(Graph & g, const std::vector<float> & x_in, int frames,
+     const int64_t text_from = s, untagged_from = text_from + c.text_tokens, speaker_from = untagged_from + c.untagged_tokens;
+     const int64_t caption_from = speaker_from + c.speaker_tokens, style_from = caption_from + c.caption_tokens;
+     const int64_t prefix_from = style_from + c.style_tokens, n_kv = prefix_from + c.prefix_tokens;
+-    bool noise = false, masked = c.untagged_tokens > 0;
++    const bool speaker_biased = speaker_attention_bias != 0.0f && c.speaker_tokens > 0;
++    bool noise = false, masked = c.untagged_tokens > 0 || speaker_biased;
+     for (const Branch & b : branch_list) {
+         noise = noise || b.speaker == Branch::Speaker::Noise;
+         masked = masked || !b.text || b.speaker == Branch::Speaker::Left || !b.caption || !b.style;
+@@ -99,6 +100,10 @@ ggml_tensor * Dit::build(Graph & g, const std::vector<float> & x_in, int frames,
+             if (!br.text || !br.tags) leave_out(text_from, untagged_from);
+             if (!br.text || br.tags) leave_out(untagged_from, speaker_from);
+             if (br.speaker == Branch::Speaker::Left) leave_out(speaker_from, caption_from);
++            else if (speaker_biased && br.speaker == Branch::Speaker::Kept) {
++                for (int64_t q = 0; q < s; q++)
++                    for (int64_t k = speaker_from; k < caption_from; k++) m[((size_t) b * s + q) * n_kv + k] = speaker_attention_bias;
++            }
+             if (!br.caption) leave_out(caption_from, style_from);
+             if (!br.style) leave_out(style_from, prefix_from);
+         }
+diff --git a/src/families/irodori-tts/dit.h b/src/families/irodori-tts/dit.h
+index 92c622f..c6d1e9e 100644
+--- a/src/families/irodori-tts/dit.h
++++ b/src/families/irodori-tts/dit.h
+@@ -80,7 +80,7 @@ public:
+      */
+     ggml_tensor * build(Graph & g, const std::vector<float> & x, int frames, float t, float delta, const Conditions & c,
+                         const std::vector<Branch> & branches, const SpeakerScale & scale = {}, std::vector<ggml_tensor *> * blocks = nullptr,
+-                        ggml_tensor ** cond = nullptr) const;
++                        ggml_tensor ** cond = nullptr, float speaker_attention_bias = 0.0f) const;
+ 
+ private:
+     const ModelFile & m_;
+diff --git a/src/families/irodori-tts/sampler.cpp b/src/families/irodori-tts/sampler.cpp
+index 77a460c..49326da 100644
+--- a/src/families/irodori-tts/sampler.cpp
++++ b/src/families/irodori-tts/sampler.cpp
+@@ -139,7 +139,10 @@ Guidance Sampler::check(const Guidance & g, int steps, Present present) const {
+         }
+     }
+     Guidance run = g;
+-    if (!reference) run.speaker = 0;
++    if (!reference) {
++        run.speaker = 0;
++        run.voice_stable = false;
++    }
+     if (!present.caption) run.caption = 0;
+     if (!present.style) run.style = 0;
+     const bool speaker = run.speaker > 0;
+@@ -291,13 +294,20 @@ SpeakerScale Sampler::speaker_scale(const Guidance & g, const std::vector<float>
+     return {g.speaker_kv_scale, g.speaker_kv_layers};
+ }
+ 
++float Sampler::speaker_attention_bias(const Guidance & g, int step, int steps) {
++    if (!g.voice_stable || steps <= 0) return 0.0f;
++    const int bias_steps = std::max(1, steps / 2);
++    return step < bias_steps ? 0.75f : 0.0f;
++}
++
+ std::vector<float> Sampler::velocity(const Conditions & c, const std::vector<float> & x, int frames, const std::vector<float> & times, int step,
+                                      const Guidance & g, std::vector<float> * out) {
+     const float t = times[step], t_next = times[step + 1];
+     std::vector<float> scales;
+     const std::vector<Branch> b = branches(step, t, g, c.untagged_tokens > 0, &scales);
+     Graph graph;
+-    ggml_tensor * result = dit_.build(graph, x, frames, t, t - t_next, c, b, speaker_scale(g, times, step));
++    const float bias = speaker_attention_bias(g, step, (int) times.size() - 1);
++    ggml_tensor * result = dit_.build(graph, x, frames, t, t - t_next, c, b, speaker_scale(g, times, step), nullptr, nullptr, bias);
+     graph.output(result);
+     graph.compute(backend_, allocr_);
+     std::vector<float> v = Graph::read(result);
+@@ -323,14 +333,39 @@ std::vector<float> Sampler::velocity(const Conditions & c, const std::vector<flo
+ }
+ 
+ std::vector<float> Sampler::sample(const Conditions & c, std::vector<float> x, int frames, int steps, const Guidance & g,
+-                                   const std::function<bool(double done)> & progress) {
++                                   const std::function<bool(double done)> & progress, StableProbe * probe) {
+     const std::vector<float> times = schedule(steps, g.sway);
+     if (g.truncation) {
+         for (float & v : x) v = v * *g.truncation;
+     }
+     for (int i = 0; i < steps; i++) {
+         if (progress && !progress((double) i / steps)) return {};
+-        const std::vector<float> v = velocity(c, x, frames, times, i, g);
++        const bool probe_here = probe && probe->step == i;
++        std::vector<float> branch_out;
++        const std::vector<float> v = velocity(c, x, frames, times, i, g, probe_here ? &branch_out : nullptr);
++        if (probe_here) {
++            const std::vector<Branch> b = branches(i, times[i], g, c.untagged_tokens > 0);
++            size_t speaker_branch = 0;
++            for (size_t k = 1; k < b.size(); k++) {
++                if (b[k].speaker != Branch::Speaker::Kept && b[k].text && b[k].caption && b[k].style && b[k].tags) {
++                    speaker_branch = k;
++                    break;
++                }
++            }
++            const size_t n = x.size();
++            if (speaker_branch > 0 && branch_out.size() >= (speaker_branch + 1) * n) {
++                long double sum_sq = 0.0L;
++                for (size_t j = 0; j < n; j++) {
++                    const long double d = static_cast<long double>(branch_out[j]) - static_cast<long double>(branch_out[speaker_branch * n + j]);
++                    sum_sq += d * d;
++                }
++                probe->rms = std::sqrt(static_cast<double>(sum_sq / static_cast<long double>(n)));
++                if (probe->allow_abort && probe->rms < static_cast<double>(probe->threshold)) {
++                    probe->triggered = true;
++                    return {};
++                }
++            }
++        }
+         const float dt = times[i + 1] - times[i];
+         for (size_t j = 0; j < x.size(); j++) x[j] = x[j] + v[j] * dt;
+     }
+diff --git a/src/families/irodori-tts/sampler.h b/src/families/irodori-tts/sampler.h
+index b353045..d8c5c0f 100644
+--- a/src/families/irodori-tts/sampler.h
++++ b/src/families/irodori-tts/sampler.h
+@@ -54,6 +54,8 @@ struct Guidance {
+      */
+     float speaker_kv_scale = 1, speaker_kv_min_t = 0;
+     int speaker_kv_layers = 0;
++    /** Enables voice stabilization (early-step speaker attention bias, probe rescue, and glitch rescue). */
++    bool voice_stable = false;
+ };
+ 
+ /**
+@@ -106,13 +108,25 @@ public:
+      */
+     SpeakerScale speaker_scale(const Guidance & g, const std::vector<float> & times, int step) const;
+ 
++    /** Intermediate-step speaker CFG probe for voice_stable early-abort retry. */
++    struct StableProbe {
++        int step = -1;
++        float threshold = 0.15f;
++        bool allow_abort = true;
++        bool triggered = false;
++        double rms = -1.0;
++    };
++
+     /**
+      * The latent, row-major [frames, latent_dim], reached from `noise` in `steps` steps. `progress`, when given, is
+      * told the fraction of the steps done before each step and once the last is done, and an empty latent comes back
+      * once it answers false.
+      */
+     std::vector<float> sample(const Conditions & c, std::vector<float> noise, int frames, int steps, const Guidance & g,
+-                              const std::function<bool(double done)> & progress = {});
++                              const std::function<bool(double done)> & progress = {}, StableProbe * probe = nullptr);
++
++    /** Additive attention logit bias applied to kept speaker tokens at `step` of `steps` when voice_stable is active. */
++    static float speaker_attention_bias(const Guidance & g, int step, int steps);
+ 
+     /**
+      * The velocity of step `step` of the schedule `times`, whose last time is 0, after the guidance and the rescaling;
+diff --git a/src/families/irodori-tts/synthesizer.cpp b/src/families/irodori-tts/synthesizer.cpp
+index 328ca8f..8e08079 100644
+--- a/src/families/irodori-tts/synthesizer.cpp
++++ b/src/families/irodori-tts/synthesizer.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "error.h"
+ #include "layout.h"
++#include "log.h"
+ #include "loudness.h"
+ #include "resample.h"
+ #include "text-cuts.h"
+@@ -394,57 +395,161 @@ std::vector<float> Synthesizer::pass(const Request & r, const Checked & k, const
+         c.prefix_patch = prefix_->patch_size();
+         c.target_start = kept;
+     }
+-    std::vector<float> x;
+-    {
+-        Timer t{st.sampling};
+-        const size_t n = (size_t) frames * latent_dim, m = k.guidance.speaker_noise ? voice.speaker.size() : 0;
+-        std::vector<float> noise = r.noise, speaker_draw = r.speaker_noise;
+-        if (noise.empty()) {
+-            // The runtime draws the speaker's noise after the latent's from the same generator.
+-            noise = gaussian_noise(r.seed, n + m);
+-            speaker_draw.assign(noise.begin() + (std::ptrdiff_t) n, noise.end());
+-            noise.resize(n);
++    const bool stable_rescue = k.guidance.voice_stable && k.reference && r.noise.empty() && !dit_.meanflow();
++    if (!stable_rescue) {
++        std::vector<float> x;
++        {
++            Timer t{st.sampling};
++            const size_t n = (size_t) frames * latent_dim, m = k.guidance.speaker_noise ? voice.speaker.size() : 0;
++            std::vector<float> noise = r.noise, speaker_draw = r.speaker_noise;
++            if (noise.empty()) {
++                // The runtime draws the speaker's noise after the latent's from the same generator.
++                noise = gaussian_noise(r.seed, n + m);
++                speaker_draw.assign(noise.begin() + (std::ptrdiff_t) n, noise.end());
++                noise.resize(n);
++            }
++            if (noise.size() != n || speaker_draw.size() != m) {
++                throw std::runtime_error("the given noise has " + std::to_string(noise.size() / latent_dim) + " frames and the speech " +
++                                         std::to_string(frames) + ", or its speaker noise " + std::to_string(speaker_draw.size()) + " values where " +
++                                         std::to_string(m) + " are wanted");
++            }
++            if (k.guidance.speaker_noise) c.speaker_noise = speaker_noise(speaker_draw, voice.speaker);
++            // The first pass reports its progress, before any audio; a later one only asks whether to stop.
++            const std::function<bool(double)> progress =
++                first ? r.progress : std::function<bool(double)>([&](double) { return !(r.stopped && r.stopped()); });
++            x = sampler_.sample(c, std::move(noise), frames, k.steps, k.guidance, progress);
+         }
+-        if (noise.size() != n || speaker_draw.size() != m) {
+-            throw std::runtime_error("the given noise has " + std::to_string(noise.size() / latent_dim) + " frames and the speech " +
+-                                     std::to_string(frames) + ", or its speaker noise " + std::to_string(speaker_draw.size()) + " values where " +
+-                                     std::to_string(m) + " are wanted");
++        if (x.empty()) return {};
++        int64_t samples = piece.length.samples;
++        if (!k.tail.keep) {
++            const int flat = k.tail.flattening_point(x, frames, latent_dim);
++            if (flat > 0) samples = std::min(samples, (int64_t) flat * codec_.hop());
+         }
+-        if (k.guidance.speaker_noise) c.speaker_noise = speaker_noise(speaker_draw, voice.speaker);
+-        // The first pass reports its progress, before any audio; a later one only asks whether to stop.
+-        const std::function<bool(double)> progress =
+-            first ? r.progress : std::function<bool(double)>([&](double) { return !(r.stopped && r.stopped()); });
+-        x = sampler_.sample(c, std::move(noise), frames, k.steps, k.guidance, progress);
++        {
++            Timer t{st.codec};
++            // The runtime decodes a continuation after the last second of its history, which the decoder's receptive field
++            // reaches, and leaves that second out of the audio.
++            const int context = continuation ? std::min((int) (history.size() / latent_dim), (int) model_->u32("irodori-tts.prefix.decode_frames")) : 0;
++            std::vector<float> latent(history.end() - (std::ptrdiff_t) context * latent_dim, history.end());
++            latent.insert(latent.end(), x.begin(), x.end());
++            int64_t skip = (int64_t) context * codec_.hop();
++            bool stopped = false;
++            const WindowRule rule = window_rule(codec_.hop(), codec_.sample_rate(), codec_.decoder_margin());
++            codec_.decode(latent, skip + samples, [&](const DecodeProgress & p) { return next_window(rule, p); }, [&](const float * s, size_t n) {
++                const size_t skipped = (size_t) std::min<int64_t>(skip, (int64_t) n);
++                skip -= (int64_t) skipped;
++                if (skipped == n) return true;
++                if (st.samples == 0) st.first_audio = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
++                st.samples += n - skipped;
++                stopped = !sink(s + skipped, n - skipped);
++                return !stopped;
++            });
++            if (stopped) return {};
++        }
++        st.frames += frames;
++        // The frames that hold the audio kept, which a later piece continues, as the runtime's caller keeps them.
++        x.resize((size_t) ((samples + codec_.hop() - 1) / codec_.hop()) * latent_dim);
++        return x;
+     }
+-    if (x.empty()) return {};
++
++    constexpr float kVoiceStableRescueThreshold = 0.15f;
++    constexpr int kVoiceStableMaxSpeakerRetries = 2;
++    constexpr float kVoiceStableMaxJump = 1.25f;
++    constexpr int kVoiceStableMaxAudioRetries = 2;
++    const int probe_step = (!continuation && k.steps >= 4) ? (std::min(k.steps, std::max(1, (k.steps + 2) / 4)) - 1) : -1;
++    uint64_t effective_seed = r.seed;
++    int speaker_retries = 0;
++    int audio_retries = 0;
++    std::vector<float> x;
+     int64_t samples = piece.length.samples;
+-    if (!k.tail.keep) {
+-        const int flat = k.tail.flattening_point(x, frames, latent_dim);
+-        if (flat > 0) samples = std::min(samples, (int64_t) flat * codec_.hop());
+-    }
+-    {
+-        Timer t{st.codec};
+-        // The runtime decodes a continuation after the last second of its history, which the decoder's receptive field
+-        // reaches, and leaves that second out of the audio.
+-        const int context = continuation ? std::min((int) (history.size() / latent_dim), (int) model_->u32("irodori-tts.prefix.decode_frames")) : 0;
+-        std::vector<float> latent(history.end() - (std::ptrdiff_t) context * latent_dim, history.end());
+-        latent.insert(latent.end(), x.begin(), x.end());
+-        int64_t skip = (int64_t) context * codec_.hop();
++
++    while (true) {
++        Sampler::StableProbe probe{probe_step, kVoiceStableRescueThreshold, probe_step >= 0 && speaker_retries < kVoiceStableMaxSpeakerRetries};
++        {
++            Timer t{st.sampling};
++            const size_t n = (size_t) frames * latent_dim, m = k.guidance.speaker_noise ? voice.speaker.size() : 0;
++            std::vector<float> noise = gaussian_noise(effective_seed, n + m);
++            std::vector<float> speaker_draw(noise.begin() + (std::ptrdiff_t) n, noise.end());
++            noise.resize(n);
++            if (k.guidance.speaker_noise) c.speaker_noise = speaker_noise(speaker_draw, voice.speaker);
++            const std::function<bool(double)> progress =
++                first ? r.progress : std::function<bool(double)>([&](double) { return !(r.stopped && r.stopped()); });
++            x = sampler_.sample(c, std::move(noise), frames, k.steps, k.guidance, progress, &probe);
++        }
++        if (probe.triggered) {
++            log_message(LogLevel::Warn, "irodori voice_stable speaker_rescue triggered: seed=" + std::to_string(effective_seed) +
++                                            ", probe_step=" + std::to_string(probe_step + 1) +
++                                            ", probe_rms=" + std::to_string(probe.rms) +
++                                            ", retry=" + std::to_string(speaker_retries + 1));
++            ++speaker_retries;
++            effective_seed += 1;
++            continue;
++        }
++        if (x.empty()) return {};
++
++        samples = piece.length.samples;
++        if (!k.tail.keep) {
++            const int flat = k.tail.flattening_point(x, frames, latent_dim);
++            if (flat > 0) samples = std::min(samples, (int64_t) flat * codec_.hop());
++        }
++
++        std::vector<float> decoded;
+         bool stopped = false;
+-        const WindowRule rule = window_rule(codec_.hop(), codec_.sample_rate(), codec_.decoder_margin());
+-        codec_.decode(latent, skip + samples, [&](const DecodeProgress & p) { return next_window(rule, p); }, [&](const float * s, size_t n) {
+-            const size_t skipped = (size_t) std::min<int64_t>(skip, (int64_t) n);
+-            skip -= (int64_t) skipped;
+-            if (skipped == n) return true;
+-            if (st.samples == 0) st.first_audio = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+-            st.samples += n - skipped;
+-            stopped = !sink(s + skipped, n - skipped);
+-            return !stopped;
+-        });
++        {
++            Timer t{st.codec};
++            const int context = continuation ? std::min((int) (history.size() / latent_dim), (int) model_->u32("irodori-tts.prefix.decode_frames")) : 0;
++            std::vector<float> latent(history.end() - (std::ptrdiff_t) context * latent_dim, history.end());
++            latent.insert(latent.end(), x.begin(), x.end());
++            int64_t skip = (int64_t) context * codec_.hop();
++            const WindowRule rule = window_rule(codec_.hop(), codec_.sample_rate(), codec_.decoder_margin());
++            codec_.decode(latent, skip + samples, [&](const DecodeProgress & p) { return next_window(rule, p); }, [&](const float * s, size_t n) {
++                const size_t skipped = (size_t) std::min<int64_t>(skip, (int64_t) n);
++                skip -= (int64_t) skipped;
++                if (skipped == n) return true;
++                decoded.insert(decoded.end(), s + skipped, s + n);
++                stopped = r.stopped && r.stopped();
++                return !stopped;
++            });
++        }
+         if (stopped) return {};
++
++        size_t non_finite = 0;
++        double max_jump = 0.0;
++        for (size_t idx = 0; idx < decoded.size(); ++idx) {
++            const float sample = decoded[idx];
++            if (!std::isfinite(sample)) {
++                ++non_finite;
++                continue;
++            }
++            if (idx > 0 && std::isfinite(decoded[idx - 1])) {
++                max_jump = std::max(max_jump, std::abs(static_cast<double>(sample) - static_cast<double>(decoded[idx - 1])));
++            }
++        }
++        if ((non_finite > 0 || max_jump > kVoiceStableMaxJump) && audio_retries < kVoiceStableMaxAudioRetries) {
++            log_message(LogLevel::Warn, "irodori voice_stable audio_quality_rescue triggered: seed=" + std::to_string(effective_seed) +
++                                            ", non_finite=" + std::to_string(non_finite) +
++                                            ", max_jump=" + std::to_string(max_jump) +
++                                            ", retry=" + std::to_string(audio_retries + 1));
++            ++audio_retries;
++            effective_seed += 1;
++            continue;
++        }
++
++        log_message(LogLevel::Info, "irodori voice_stable complete: seed=" + std::to_string(effective_seed) +
++                                        ", probe_step=" + std::to_string(probe_step + 1) +
++                                        ", probe_rms=" + std::to_string(probe.rms) +
++                                        ", max_jump=" + std::to_string(max_jump) +
++                                        ", non_finite=" + std::to_string(non_finite) +
++                                        ", spk_retries=" + std::to_string(speaker_retries) +
++                                        ", audio_retries=" + std::to_string(audio_retries));
++        if (!decoded.empty()) {
++            if (st.samples == 0) st.first_audio = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
++            st.samples += decoded.size();
++            if (!sink(decoded.data(), decoded.size())) return {};
++        }
++        break;
+     }
+     st.frames += frames;
+-    // The frames that hold the audio kept, which a later piece continues, as the runtime's caller keeps them.
+     x.resize((size_t) ((samples + codec_.hop() - 1) / codec_.hop()) * latent_dim);
+     return x;
+ }

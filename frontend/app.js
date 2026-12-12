@@ -357,6 +357,14 @@
     $("styleHeading").textContent = isV5
       ? "2. Style（演技枠・Style Caption）"
       : "2. Style（演技枠・--instructions）";
+    const vsCb = $("paramVoiceStable");
+    if (vsCb) {
+      vsCb.disabled = isV5;
+    }
+    const vsNote = $("voiceStableEngineNote");
+    if (vsNote) {
+      vsNote.classList.toggle("hidden", !isV5);
+    }
     syncVoiceModeUi();
   }
 
@@ -812,6 +820,9 @@
         params.cfg_scale_style = safeNumber($("paramCfgStyle").value || "5.0", 5.0);
       }
     }
+    if (state.engine !== "v5-small" && $("paramVoiceStable")?.checked) {
+      params.voice_stable = true;
+    }
     return params;
   }
 
@@ -825,8 +836,9 @@
     $("resultDownloadLink").href = data.audio_url;
     $("resultDownloadLink").download = `koe_${data.generation_id}.wav`;
     const refNote = data.ref_filename ? ` | 参照: ${data.ref_filename}` : "";
+    const vsNote = data.used_params?.voice_stable ? " | 声質安定ON" : "";
     $("resultMeta").textContent =
-      `Engine: ${data.engine}${refNote} | 時間: ${data.duration_sec}s | 推論: ${data.elapsed_sec}s | ${data.sample_rate}Hz`;
+      `Engine: ${data.engine}${refNote}${vsNote} | 時間: ${data.duration_sec}s | 推論: ${data.elapsed_sec}s | ${data.sample_rate}Hz`;
     $("saveFeedback").textContent = "";
     if (!$("saveName").value.trim()) {
       if (data.ref_filename) {

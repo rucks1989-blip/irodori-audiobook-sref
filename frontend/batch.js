@@ -39,6 +39,7 @@
     project: null,
     characters: [],
     castMap: {},
+    voiceStable: { narration: false, dialogue: false },
     selectedCharIds: new Set(),
     charFilter: "all", // "all" | "unassigned" | "assigned" | "major" | "mob"
     charSearch: "",
@@ -60,6 +61,12 @@
     gachaMeta: {}, // character_id -> { band, min_distance, temperature, sref }
     auditionBusy: {}, // character_id -> boolean
     bulkAssignBusy: false,
+    inheritSources: [],
+    inheritPreview: null,
+    inheritSourceDir: "",
+    inheritSelections: {}, // target_character_id -> selected candidate index
+    inheritDecisions: {}, // target_character_id -> "pending" | "approved" | "rejected"
+    inheritBusy: false,
   };
 
   function showBatchError(msg) {
@@ -385,7 +392,8 @@
     });
   }
 
-  async function loadProject(dirPath) {
+  async function loadProject(dirPath, opts = {}) {
+    const promptIfEmpty = opts.promptIfEmpty !== false;
     const target = (dirPath ?? $("batchProjectPathInput").value).trim();
     if (!target) {
       showBatchError("プロジェクトフォルダパスを入力してください。");
@@ -414,6 +422,16 @@
       batchState.characters.forEach((ch) => {
         batchState.castMap[ch.character_id] = { ...(ch.cast || {}) };
       });
+      batchState.voiceStable = {
+        narration: Boolean(data.voice_stable?.narration),
+        dialogue: Boolean(data.voice_stable?.dialogue),
+      };
+      if ($("batchVoiceStableNarration")) {
+        $("batchVoiceStableNarration").checked = batchState.voiceStable.narration;
+      }
+      if ($("batchVoiceStableDialogue")) {
+        $("batchVoiceStableDialogue").checked = batchState.voiceStable.dialogue;
+      }
       batchState.recentProjects = data.recent_projects || batchState.recentProjects;
       batchState.ffmpegAvailable = Boolean(data.ffmpeg_available);
       batchState.dirtyCast = false;
@@ -440,11 +458,19 @@
       renderJobErrors(data.errors || []);
       renderJobWarnings(data.warnings || []);
       $("btnBatchRefreshProject").disabled = false;
+      $("btnBatchOpenInherit").disabled = false;
       $("batchCastSection").classList.remove("hidden");
       $("batchActionSection").classList.remove("hidden");
       $("batchCastSaveStatus").textContent = data.cast_exists
         ? "koe_seed_cast.json から読込済み"
         : "初期設定（未保存）";
+
+      const assignedChars = batchState.characters.filter((c) =>
+        isCastAssigned(batchState.castMap[c.character_id])
+      ).length;
+      if (promptIfEmpty && assignedChars === 0 && batchState.characters.length > 0) {
+        openStartModeModal();
+      }
     } catch (err) {
       showBatchError(`プロジェクト読込エラー: ${err.message}`);
     } finally {
@@ -507,8 +533,15 @@
         body: JSON.stringify({
           project_dir: batchState.project.project_dir,
           characters: batchState.castMap,
+          voice_stable: batchState.voiceStable,
         }),
       });
+      if (res.voice_stable) {
+        batchState.voiceStable = {
+          narration: Boolean(res.voice_stable.narration),
+          dialogue: Boolean(res.voice_stable.dialogue),
+        };
+      }
       batchState.dirtyCast = false;
       $("batchCastSaveStatus").textContent = "koe_seed_cast.json に保存済み ✓";
       if (batchState.project?.stats) {
@@ -1131,6 +1164,15 @@
     setTimeout(() => $("batchKeepName").focus(), 20);
   }
 
+  function resolveVoiceStableForPreview(ch, chosen) {
+    const t = String(chosen?.type || "").trim().toLowerCase();
+    const isNarration =
+      t === "narration" || (!t && ch?.character_id === "narrator");
+    return isNarration
+      ? Boolean(batchState.voiceStable?.narration)
+      : Boolean(batchState.voiceStable?.dialogue);
+  }
+
   async function generateAuditionForKeep(ch, cast, card, src) {
     const samples = ch.sample_lines || [];
     const selEl = card?.querySelector(".batch-audition-select");
@@ -1158,6 +1200,8 @@
         cast: effectiveCast,
         text,
         line_id: lineId,
+        line_type: chosen?.type || null,
+        voice_stable: resolveVoiceStableForPreview(ch, chosen),
       }),
     });
     batchState.auditionResults[ch.character_id] = res;
@@ -1473,11 +1517,15 @@
           text,
           line_id: lineId,
           line_type: chosen?.type || null,
+          voice_stable: resolveVoiceStableForPreview(ch, chosen),
         }),
       });
       batchState.auditionResults[cid] = res;
       const up = res.used_params || {};
       const guardNotes = [];
+      if (up.voice_stable) {
+        guardNotes.push("声質安定ON");
+      }
       if (up.long_dialogue_split) {
         guardNotes.push(`長台詞非常分割(${up.sentence_count || 2}分割)`);
       }
@@ -1752,7 +1800,7 @@
       !isRunning &&
       batchState.project
     ) {
-      loadProject(batchState.project.project_dir);
+      loadProject(batchState.project.project_dir, { promptIfEmpty: false });
       shared().refreshStatus();
     }
   }
@@ -1943,6 +1991,384 @@
     }
   }
 
+  function openStartModeModal() {
+    if (!batchState.project) return;
+    const p = batchState.project;
+    const totalChars = batchState.characters.length;
+    $("batchStartModeMessage").textContent =
+      `「${p.project_id || p.project_dir}」（全 ${totalChars} キャラ）を読み込みました。現在、声の割当は 0 件です。既存プロジェクト（前巻・別編など）から名前が似ているキャラの声設定を引き継ぎますか？`;
+    $("batchStartModeModal").classList.remove("hidden");
+  }
+
+  function closeStartModeModal() {
+    $("batchStartModeModal").classList.add("hidden");
+  }
+
+  function closeInheritModal() {
+    if (batchState.inheritBusy) return;
+    $("batchInheritModal").classList.add("hidden");
+  }
+
+  function renderInheritSourceDropdown() {
+    const sel = $("batchInheritSourceSelect");
+    const sources = batchState.inheritSources || [];
+    sel.innerHTML = `<option value="">（引き継ぎ元プロジェクトを選択）</option>`;
+    sources.forEach((src) => {
+      const opt = document.createElement("option");
+      opt.value = src.project_dir;
+      const castTag = src.cast_exists ? "cast有" : "cast未作成";
+      opt.textContent = `${src.folder_name} (${src.project_id}) — 割当済 ${src.assigned_characters}/${src.total_characters}人 [${castTag}]`;
+      sel.appendChild(opt);
+    });
+  }
+
+  function updateInheritFooterCounts() {
+    const preview = batchState.inheritPreview;
+    const matches = preview?.matches || [];
+    let approved = 0;
+    let rejected = 0;
+    let pending = 0;
+    matches.forEach((m) => {
+      const d = batchState.inheritDecisions[m.target_character_id] || "pending";
+      if (d === "approved") approved += 1;
+      else if (d === "rejected") rejected += 1;
+      else pending += 1;
+    });
+    $("batchInheritDecisionStats").textContent =
+      `承認: ${approved}件 / 拒否: ${rejected}件 / 未決定: ${pending}件`;
+    const applyBtn = $("btnBatchInheritApply");
+    applyBtn.textContent = `承認した ${approved} 件を反映`;
+    applyBtn.disabled = batchState.inheritBusy || approved === 0;
+  }
+
+  function renderInheritMatches() {
+    const list = $("batchInheritMatchList");
+    const toolbar = $("batchInheritToolbar");
+    const summaryEl = $("batchInheritSummary");
+    const preview = batchState.inheritPreview;
+    const esc = shared().escapeHtml;
+
+    if (!preview) {
+      toolbar.classList.add("hidden");
+      summaryEl.textContent = "";
+      list.innerHTML = `<p class="hint">引き継ぎ元プロジェクトを選択して「🔍 候補を照合」を押してください。</p>`;
+      updateInheritFooterCounts();
+      return;
+    }
+
+    summaryEl.textContent =
+      `引き継ぎ元: ${preview.source_project_id}（割当済 ${preview.source_assigned_count}人） → 現在: ${preview.target_project_id}（未割当 ${preview.target_unassigned_count}人） / 候補あり ${preview.matched_count}件`;
+
+    const matches = preview.matches || [];
+    if (matches.length === 0) {
+      toolbar.classList.add("hidden");
+      list.innerHTML = `<p class="hint">名前が一致・類似する未割当キャラクターの候補は見つかりませんでした。</p>`;
+      updateInheritFooterCounts();
+      return;
+    }
+
+    toolbar.classList.remove("hidden");
+    const prevScrollTop = list.scrollTop;
+    list.innerHTML = "";
+
+    matches.forEach((m) => {
+      const tCid = m.target_character_id;
+      const cands = m.candidates || [];
+      let selIdx = Number(batchState.inheritSelections[tCid] ?? 0);
+      if (!Number.isInteger(selIdx) || selIdx < 0 || selIdx >= cands.length) {
+        selIdx = 0;
+        batchState.inheritSelections[tCid] = 0;
+      }
+      const cand = cands[selIdx];
+      const decision = batchState.inheritDecisions[tCid] || "pending";
+      const rowStateClass =
+        decision === "approved"
+          ? "is-approved"
+          : decision === "rejected"
+          ? "is-rejected"
+          : "";
+
+      const row = document.createElement("div");
+      row.className = `inherit-match-row ${rowStateClass}`;
+      row.dataset.targetCharacterId = tCid;
+
+      const scorePct = Math.round(Number(cand.score || 0) * 100);
+      const matchBadgeClass = `match-badge-${cand.match_type || "fuzzy"}`;
+      const vp = cand.voice_preview || {};
+
+      let sourceControlHtml = "";
+      if (cands.length > 1) {
+        const opts = cands
+          .map((c, idx) => {
+            const pct = Math.round(Number(c.score || 0) * 100);
+            return `<option value="${idx}" ${idx === selIdx ? "selected" : ""}>${esc(c.source_display_name)} (${esc(c.match_label)} ${pct}%)</option>`;
+          })
+          .join("");
+        sourceControlHtml = `<select class="inherit-cand-select" title="候補を切り替え">${opts}</select>`;
+      } else {
+        sourceControlHtml = `<strong>${esc(cand.source_display_name)}</strong> <span class="batch-char-id">(${esc(cand.source_character_id)})</span>`;
+      }
+
+      const warnNotes = [];
+      if (vp.file_exists === false) {
+        warnNotes.push("⚠ 参照ファイルが元の場所に見つかりません");
+      }
+      if (vp.library_exists === false) {
+        warnNotes.push("⚠ ライブラリ項目が見つかりません");
+      }
+      const warnHtml =
+        warnNotes.length > 0
+          ? `<span class="hint" style="color:var(--danger)">${esc(warnNotes.join(" / "))}</span>`
+          : "";
+
+      row.innerHTML = `
+        <div class="inherit-row-top">
+          <div class="inherit-pair">
+            <div class="inherit-target-info">
+              <strong>${esc(m.target_display_name)}</strong>
+              <span class="batch-char-id">(${esc(tCid)})</span>
+              <span class="tag-badge">${m.target_line_count}行</span>
+            </div>
+            <span class="inherit-arrow">⇔</span>
+            <div class="inherit-source-info">
+              ${sourceControlHtml}
+              <span class="tag-badge ${esc(matchBadgeClass)}" title="${esc(cand.match_reason || "")}">${esc(cand.match_label)} ${scorePct}%</span>
+            </div>
+          </div>
+          <div class="inherit-decision-btns">
+            <button type="button" class="btn btn-secondary btn-xs btn-inherit-approve ${decision === "approved" ? "active" : ""}">✓ 承認</button>
+            <button type="button" class="btn btn-ghost btn-xs btn-inherit-reject ${decision === "rejected" ? "active" : ""}">✕ 拒否</button>
+          </div>
+        </div>
+        <div class="inherit-voice-preview">
+          <span class="tag-badge tag-engine">${esc(vp.engine || "-")}</span>
+          <span class="tag-badge">${esc(vp.voice_mode_label || vp.voice_mode || "-")}</span>
+          <span class="inherit-voice-source">${esc(vp.source_summary || "-")}</span>
+          ${warnHtml}
+        </div>
+      `;
+
+      const candSel = row.querySelector(".inherit-cand-select");
+      if (candSel) {
+        candSel.addEventListener("change", (e) => {
+          const nextIdx = parseInt(e.target.value || "0", 10);
+          batchState.inheritSelections[tCid] = Number.isFinite(nextIdx) ? nextIdx : 0;
+          batchState.inheritDecisions[tCid] = "pending";
+          renderInheritMatches();
+        });
+      }
+
+      row.querySelector(".btn-inherit-approve").addEventListener("click", () => {
+        batchState.inheritDecisions[tCid] =
+          batchState.inheritDecisions[tCid] === "approved" ? "pending" : "approved";
+        renderInheritMatches();
+      });
+
+      row.querySelector(".btn-inherit-reject").addEventListener("click", () => {
+        batchState.inheritDecisions[tCid] =
+          batchState.inheritDecisions[tCid] === "rejected" ? "pending" : "rejected";
+        renderInheritMatches();
+      });
+
+      list.appendChild(row);
+    });
+
+    list.scrollTop = prevScrollTop;
+    updateInheritFooterCounts();
+  }
+
+  async function runInheritPreview(sourceDir) {
+    if (!batchState.project) return;
+    const rawDir = (sourceDir ?? $("batchInheritSourcePath").value).trim();
+    if (!rawDir) {
+      $("batchInheritFeedback").textContent = "引き継ぎ元プロジェクトフォルダを指定してください。";
+      return;
+    }
+    $("batchInheritFeedback").textContent = "候補を照合中...";
+    $("btnBatchInheritPreview").disabled = true;
+    try {
+      const res = await shared().apiJson("/api/batch/project/inherit-preview", {
+        method: "POST",
+        body: JSON.stringify({
+          project_dir: batchState.project.project_dir,
+          source_project_dir: rawDir,
+        }),
+      });
+      batchState.inheritSourceDir = res.source_project_dir;
+      $("batchInheritSourcePath").value = res.source_project_dir;
+      batchState.inheritPreview = res;
+      batchState.inheritSelections = {};
+      batchState.inheritDecisions = {};
+      (res.matches || []).forEach((m) => {
+        batchState.inheritSelections[m.target_character_id] = 0;
+        batchState.inheritDecisions[m.target_character_id] = "pending";
+      });
+      $("batchInheritFeedback").textContent = "";
+      renderInheritMatches();
+    } catch (err) {
+      batchState.inheritPreview = null;
+      renderInheritMatches();
+      $("batchInheritFeedback").textContent = `照合エラー: ${err.message}`;
+    } finally {
+      $("btnBatchInheritPreview").disabled = false;
+    }
+  }
+
+  async function openInheritModal() {
+    if (!batchState.project) return;
+    if (batchState.dirtyCast) {
+      const savedOk = await saveCastNow();
+      if (!savedOk) return;
+    }
+    batchState.inheritPreview = null;
+    batchState.inheritSourceDir = "";
+    batchState.inheritSelections = {};
+    batchState.inheritDecisions = {};
+    $("batchInheritSourcePath").value = "";
+    $("batchInheritFeedback").textContent = "";
+    renderInheritMatches();
+    $("batchInheritModal").classList.remove("hidden");
+
+    try {
+      const res = await shared().apiJson(
+        `/api/batch/project/inherit-sources?exclude_dir=${encodeURIComponent(batchState.project.project_dir)}`
+      );
+      batchState.inheritSources = res.sources || [];
+      renderInheritSourceDropdown();
+      const firstAssigned = batchState.inheritSources.find(
+        (s) => s.cast_exists && Number(s.assigned_characters || 0) > 0
+      );
+      if (firstAssigned) {
+        $("batchInheritSourceSelect").value = firstAssigned.project_dir;
+        $("batchInheritSourcePath").value = firstAssigned.project_dir;
+        await runInheritPreview(firstAssigned.project_dir);
+      }
+    } catch (err) {
+      $("batchInheritFeedback").textContent = `履歴取得エラー: ${err.message}`;
+    }
+  }
+
+  async function browseInheritSourceFolder() {
+    const btn = $("btnBatchInheritBrowse");
+    const origText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "選択中...";
+    try {
+      const res = await shared().apiJson("/api/batch/browse-folder", {
+        method: "POST",
+        body: JSON.stringify({
+          initial_dir:
+            $("batchInheritSourcePath").value.trim() ||
+            batchState.project?.project_dir ||
+            null,
+          title: "引き継ぎ元プロジェクトフォルダを選択（characters.json / lines.json）",
+        }),
+      });
+      if (!res.cancelled && res.path) {
+        $("batchInheritSourcePath").value = res.path;
+        $("batchInheritSourceSelect").value = "";
+        await runInheritPreview(res.path);
+      }
+    } catch (err) {
+      $("batchInheritFeedback").textContent = `フォルダ参照エラー: ${err.message}`;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  }
+
+  function approveExactMatchesOnly() {
+    const matches = batchState.inheritPreview?.matches || [];
+    let count = 0;
+    matches.forEach((m) => {
+      const tCid = m.target_character_id;
+      const cands = m.candidates || [];
+      const selIdx = Number(batchState.inheritSelections[tCid] ?? 0);
+      const cand = cands[selIdx] || cands[0];
+      if (cand && cand.match_type === "exact") {
+        batchState.inheritDecisions[tCid] = "approved";
+        count += 1;
+      }
+    });
+    renderInheritMatches();
+    $("batchInheritFeedback").textContent =
+      count > 0
+        ? `完全一致の ${count} 件を承認しました。`
+        : "完全一致の候補はありませんでした。";
+  }
+
+  async function applyApprovedInheritances() {
+    if (!batchState.project || !batchState.inheritSourceDir || batchState.inheritBusy) return;
+    const matches = batchState.inheritPreview?.matches || [];
+    const approvals = [];
+    matches.forEach((m) => {
+      const tCid = m.target_character_id;
+      if (batchState.inheritDecisions[tCid] !== "approved") return;
+      const cands = m.candidates || [];
+      const selIdx = Number(batchState.inheritSelections[tCid] ?? 0);
+      const cand = cands[selIdx] || cands[0];
+      if (!cand) return;
+      approvals.push({
+        target_character_id: tCid,
+        source_character_id: cand.source_character_id,
+      });
+    });
+    if (approvals.length === 0) return;
+
+    batchState.inheritBusy = true;
+    const applyBtn = $("btnBatchInheritApply");
+    applyBtn.disabled = true;
+    $("batchInheritFeedback").textContent = "引き継ぎ設定を反映・保存中...";
+
+    try {
+      const res = await shared().apiJson("/api/batch/project/inherit-apply", {
+        method: "POST",
+        body: JSON.stringify({
+          project_dir: batchState.project.project_dir,
+          source_project_dir: batchState.inheritSourceDir,
+          approvals,
+        }),
+      });
+      const updatedChars = res.characters || {};
+      const warns = res.ref_wav_warnings || {};
+      Object.entries(updatedChars).forEach(([cid, entry]) => {
+        batchState.castMap[cid] = { ...entry };
+      });
+      batchState.characters.forEach((ch) => {
+        const cid = ch.character_id;
+        if (updatedChars[cid]) {
+          ch.cast = { ...updatedChars[cid] };
+          ch.assigned = isCastAssigned(ch.cast);
+        }
+        const w = warns[cid];
+        ch.ref_wav_warning = w ? w.warning : null;
+        ch.ref_wav_max_silence_sec = w ? w.max_internal_silence_sec : null;
+      });
+      batchState.dirtyCast = false;
+      if (batchState.project?.stats) {
+        batchState.project.stats.assigned_characters = res.assigned_characters;
+      }
+      if (res.applied_count > 0) {
+        batchState.project.cast_exists = true;
+        $("batchCastSaveStatus").textContent = "koe_seed_cast.json に保存済み ✓";
+      }
+      renderProjectSummary();
+      renderCharacters();
+      batchState.inheritBusy = false;
+      closeInheritModal();
+      const skipNote =
+        res.skipped_count > 0 ? `（スキップ ${res.skipped_count} 件）` : "";
+      showBatchInfo(
+        `${res.applied_count} キャラクターの声設定を引き継ぎ、koe_seed_cast.json へ保存しました${skipNote}。`
+      );
+    } catch (err) {
+      $("batchInheritFeedback").textContent = `反映エラー: ${err.message}`;
+    } finally {
+      batchState.inheritBusy = false;
+      updateInheritFooterCounts();
+    }
+  }
+
   function wireBatchEvents() {
     document.querySelectorAll("#mainModeTabs .main-tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => switchMainTab(btn.dataset.mainTab));
@@ -1957,8 +2383,40 @@
       }
     });
     $("btnBatchRefreshProject").addEventListener("click", () => {
-      if (batchState.project) loadProject(batchState.project.project_dir);
+      if (batchState.project) loadProject(batchState.project.project_dir, { promptIfEmpty: false });
     });
+    $("btnBatchOpenInherit").addEventListener("click", openInheritModal);
+    $("btnCloseStartMode").addEventListener("click", closeStartModeModal);
+    $("btnStartModeNew").addEventListener("click", closeStartModeModal);
+    $("btnStartModeInherit").addEventListener("click", () => {
+      closeStartModeModal();
+      openInheritModal();
+    });
+    $("batchStartModeModal").addEventListener("click", (e) => {
+      if (e.target === $("batchStartModeModal")) closeStartModeModal();
+    });
+
+    $("btnCloseBatchInherit").addEventListener("click", closeInheritModal);
+    $("btnBatchInheritCancel").addEventListener("click", closeInheritModal);
+    $("batchInheritModal").addEventListener("click", (e) => {
+      if (e.target === $("batchInheritModal")) closeInheritModal();
+    });
+    $("batchInheritSourceSelect").addEventListener("change", (e) => {
+      if (e.target.value) {
+        $("batchInheritSourcePath").value = e.target.value;
+        runInheritPreview(e.target.value);
+      }
+    });
+    $("batchInheritSourcePath").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        runInheritPreview();
+      }
+    });
+    $("btnBatchInheritBrowse").addEventListener("click", browseInheritSourceFolder);
+    $("btnBatchInheritPreview").addEventListener("click", () => runInheritPreview());
+    $("btnBatchInheritApproveExact").addEventListener("click", approveExactMatchesOnly);
+    $("btnBatchInheritApply").addEventListener("click", applyApprovedInheritances);
     $("batchRecentSelect").addEventListener("change", (e) => {
       if (e.target.value) {
         $("batchProjectPathInput").value = e.target.value;
@@ -2040,6 +2498,19 @@
       });
     });
 
+    if ($("batchVoiceStableNarration")) {
+      $("batchVoiceStableNarration").addEventListener("change", (e) => {
+        batchState.voiceStable.narration = Boolean(e.target.checked);
+        scheduleSaveCast();
+      });
+    }
+    if ($("batchVoiceStableDialogue")) {
+      $("batchVoiceStableDialogue").addEventListener("change", (e) => {
+        batchState.voiceStable.dialogue = Boolean(e.target.checked);
+        scheduleSaveCast();
+      });
+    }
+
     $("batchSkipExisting").addEventListener("change", (e) => {
       if (e.target.checked) $("batchOverwriteExisting").checked = false;
     });
@@ -2068,8 +2539,13 @@
       if (e.target === $("batchKeepModal")) closeKeepModal();
     });
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && !$("batchKeepModal").classList.contains("hidden")) {
+      if (e.key !== "Escape") return;
+      if (!$("batchKeepModal").classList.contains("hidden")) {
         closeKeepModal();
+      } else if (!$("batchInheritModal").classList.contains("hidden")) {
+        closeInheritModal();
+      } else if (!$("batchStartModeModal").classList.contains("hidden")) {
+        closeStartModeModal();
       }
     });
     $("batchKeepForm").addEventListener("submit", submitKeepModal);

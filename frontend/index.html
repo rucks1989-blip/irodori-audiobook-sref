@@ -336,6 +336,14 @@
           </div>
         </details>
 
+        <div class="generate-options-row">
+          <label class="checkbox-label" id="voiceStableLabel" title="v4.1-Sref / v5-Sref 専用：推論前半の speaker アテンション補正＋外れシード早期再抽選で声質を安定させます">
+            <input type="checkbox" id="paramVoiceStable" />
+            <span>声質安定モード</span>
+          </label>
+          <span id="voiceStableEngineNote" class="hint hidden">（v4.1-Sref / v5-Sref 専用）</span>
+        </div>
+
         <div class="generate-bar">
           <button type="button" class="btn btn-primary btn-lg" id="btnGenerate">▶ 音声生成</button>
           <span id="generateSpinner" class="spinner-text hidden">推論中...（初回はモデル読込に時間がかかります）</span>
@@ -423,6 +431,7 @@
         <button type="button" class="btn btn-secondary" id="btnBatchBrowseFolder" title="Windowsのフォルダ選択ダイアログを開く">📁 参照</button>
         <button type="button" class="btn btn-primary" id="btnBatchLoadProject">📂 読込</button>
         <button type="button" class="btn btn-ghost" id="btnBatchRefreshProject" disabled>↻ 再スキャン</button>
+        <button type="button" class="btn btn-secondary" id="btnBatchOpenInherit" disabled title="別プロジェクト（前巻・次巻・番外編など）から名前が似ているキャラの声設定を引き継ぐ">📋 別プロジェクトから引き継ぐ</button>
       </div>
 
       <div class="batch-recent-row" id="batchRecentRow">
@@ -605,6 +614,17 @@
         </div>
 
         <div class="batch-options-col">
+          <div class="voice-stable-toggle-row" title="v4.1-Sref / v5-Sref 専用の声質安定モード（推論前半の speaker アテンション補正＋外れシード早期再抽選。v5-Smallでは自動スキップ）">
+            <span class="label-inline">声質安定モード（v4.1-Sref / v5-Sref 専用）:</span>
+            <label class="checkbox-label">
+              <input type="checkbox" id="batchVoiceStableNarration" />
+              <span>地の文</span>
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="batchVoiceStableDialogue" />
+              <span>セリフ</span>
+            </label>
+          </div>
           <label class="checkbox-label">
             <input type="checkbox" id="batchSkipExisting" checked />
             <span>生成済みの <code>{line_id}.wav</code> をスキップする（レジューム対応）</span>
@@ -696,6 +716,17 @@
         </div>
 
         <div class="batch-options-col">
+          <div class="voice-stable-toggle-row" title="v4.1-Sref / v5-Sref 専用の声質安定モード（推論前半の speaker アテンション補正＋外れシード早期再抽選。v5-Smallでは自動スキップ）">
+            <span class="label-inline">声質安定モード（v4.1-Sref / v5-Sref 専用）:</span>
+            <label class="checkbox-label">
+              <input type="checkbox" id="batchVoiceStableNarration" />
+              <span>地の文</span>
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="batchVoiceStableDialogue" />
+              <span>セリフ</span>
+            </label>
+          </div>
           <label class="checkbox-label">
             <input type="checkbox" id="mergeSplitBySourceFile" />
             <span id="mergeSplitBySourceFileLabel">章ごと（<code>source_file</code> 単位）にファイルを分けて出力する</span>
@@ -944,6 +975,67 @@
           <button type="button" class="btn btn-ghost" id="btnBatchKeepCancel">キャンセル</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- 初回読込時の開始方法選択モーダル -->
+  <div id="batchStartModeModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="batchStartModeTitle">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="batchStartModeTitle">プロジェクトの開始方法を選択</h3>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCloseStartMode">✕</button>
+      </div>
+      <p id="batchStartModeMessage" class="hint"></p>
+      <div class="modal-actions start-mode-actions">
+        <button type="button" class="btn btn-secondary" id="btnStartModeNew">新規プロジェクトとして開始</button>
+        <button type="button" class="btn btn-primary" id="btnStartModeInherit">既存プロジェクトから声を引き継ぐ</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 別プロジェクトからの声引き継ぎモーダル -->
+  <div id="batchInheritModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="batchInheritModalTitle">
+    <div class="modal modal-xl">
+      <div class="modal-header">
+        <h3 id="batchInheritModalTitle">📋 別プロジェクトから声を引き継ぐ</h3>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCloseBatchInherit">✕</button>
+      </div>
+
+      <p class="hint">
+        引き継ぎ元の「声割当済みキャラ」と現在の「未割当キャラ」を名前・表記揺れ・別名で照合します。初期状態はすべて未決定のため、承認した行のみ反映されます。
+      </p>
+
+      <div class="inherit-source-bar">
+        <div class="inherit-source-row">
+          <label class="label-inline" for="batchInheritSourceSelect">履歴から選択:</label>
+          <select id="batchInheritSourceSelect">
+            <option value="">（引き継ぎ元プロジェクトを選択）</option>
+          </select>
+        </div>
+        <div class="inherit-source-row">
+          <input type="text" id="batchInheritSourcePath" placeholder="引き継ぎ元プロジェクトフォルダのパスを入力または参照..." />
+          <button type="button" class="btn btn-secondary btn-sm" id="btnBatchInheritBrowse">📁 参照</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btnBatchInheritPreview">🔍 候補を照合</button>
+        </div>
+        <div id="batchInheritSummary" class="hint"></div>
+      </div>
+
+      <div id="batchInheritToolbar" class="inherit-toolbar hidden">
+        <button type="button" class="btn btn-secondary btn-xs" id="btnBatchInheritApproveExact">完全一致のみ一括承認</button>
+        <span id="batchInheritDecisionStats" class="hint">承認: 0件 / 拒否: 0件 / 未決定: 0件</span>
+      </div>
+
+      <div id="batchInheritMatchList" class="inherit-match-list">
+        <p class="hint">引き継ぎ元プロジェクトを選択して「🔍 候補を照合」を押してください。</p>
+      </div>
+
+      <div class="modal-actions inherit-footer">
+        <span id="batchInheritFeedback" class="hint inherit-feedback"></span>
+        <div class="inherit-footer-btns">
+          <button type="button" class="btn btn-success" id="btnBatchInheritApply" disabled>承認した 0 件を反映</button>
+          <button type="button" class="btn btn-ghost" id="btnBatchInheritCancel">閉じる</button>
+        </div>
+      </div>
     </div>
   </div>
 

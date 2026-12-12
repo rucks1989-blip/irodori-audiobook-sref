@@ -1,6 +1,6 @@
 # irodori-audiobook-sref (`koe-seed`)
 
-> **English Summary:** A Windows-focused local Web UI voice studio and long-form audiobook batch generator for **Irodori-TTS** (`v4.1-Sref` and `v5-Sref` via `speech.cpp` 0.15.1, plus `v5-Small` via PyTorch). Features Sref gacha & blending, auto-cached `.speaker.safetensors` / `.voice.gguf` support across Sref engines, a tagged voice library, non-destructive character casting (`koe_seed_cast.json`), resumable batch synthesis with tail-cutoff auto-retry guard, and chapter-aware WAV/M4A merging with per-character speed scaling.
+> **English Summary:** A Windows-focused local Web UI voice studio and long-form audiobook batch generator for **Irodori-TTS** (`v4.1-Sref` and `v5-Sref` via `speech.cpp` 0.15.1, plus `v5-Small` via PyTorch). Features Sref gacha & blending, auto-cached `.speaker.safetensors` / `.voice.gguf` support across Sref engines, a tagged voice library, non-destructive character casting (`koe_seed_cast.json`) with cross-project voice inheritance, request-level C++ voice-stable mode (`v4.1-Sref` / `v5-Sref`), resumable batch synthesis with tail-cutoff auto-retry guard, and chapter-aware WAV/M4A merging with per-character speed scaling.
 
 ---
 
@@ -19,9 +19,12 @@
 - **声づくりスタジオ**
   - **Sref ガチャ＆ブレンド**：ランダム Sref シードの一括試聴、および複数シードの重み付きブレンド（例：`sref:256:0.5,4096:0.5?t=0.9`）。重みは **`-1.0〜2.0` の負の重み（引き算ブレンド）** にも対応し、合計重み（`Σw`）のリアルタイム表示とゼロ和防止チェックを備えています。
   - **多様な参照入力**：参照 WAV ファイル、Speaker Inversion 学習済み `.speaker.safetensors`（`v5-Small`・`v5-Sref`・`v4.1-Sref` 全エンジン対応。`Sref` 系では裏側で `speech.exe voice` により `.voice.gguf` へ自動変換して `temp/_voice_cache/` にキャッシュし、2回目以降は変換ゼロ＆サーバー再起動なしで高速推論）、変換済み `.voice.gguf`（`v5-Sref` / `v4.1-Sref`）、`Voice Caption`（`v5-Small` 専用）、`Style Caption`（`instructions`・演技指示、速度・ステップ数など既存パラメータと併用可能）。
+  - **声質安定モード（ON/OFF・`v4.1-Sref` / `v5-Sref`）**：生成ボタン付近の **「声質安定モード」** チェックボックス（既定 OFF）からリクエスト単位で ON/OFF 可能。同一シードで通常版との聴き比べができ、`v5-Small` 選択時は非破壊スキップ＋UI 注記が表示されます。
   - **メモ付き声キープ（声ライブラリ）**：気に入った声を `library/` に性別・お気に入り・メモ付きで保存し、後から復元・バッチ割当が可能。
 - **長編オーディオブック向けバッチ生成**
   - **非破壊プロジェクト管理**：入力 JSON（`characters.json` / `lines.json`）は一切書き換えず、キャスティング設定を `koe_seed_cast.json` に独立保存。
+  - **別プロジェクトからの声設定引き継ぎ**：未割当（0 件）のプロジェクト読込時は「新規開始 / 既存プロジェクトから引き継ぐ」の 2 択モーダルを表示し、割当済みプロジェクトでもバッチ画面上部の常設ボタン（`📋 別プロジェクトから引き継ぐ`）からいつでも起動できます。日本語の表記揺れ（括弧書き・敬称・中黒・空白・全角半角・別名・部分一致・文字類似度）に対応したマッチング一覧を提示し、承認したキャラのみ「エンジン / 声の指定方法 / 声ソース」を非破壊で反映します（既割当キャラや `Style Caption`・再生速度等は維持）。
+  - **声質安定モード（地の文 / セリフ 2 トグル・`v4.1-Sref` / `v5-Sref`）**：バッチ画面で **「地の文」 / 「セリフ」** の 2 系統のみ ON/OFF を切り替え可能（既定どちらも OFF、`koe_seed_cast.json` の `voice_stable` に非破壊保存）。サーバー再起動なしで 1 本のバッチ中に「地の文 ON / セリフ OFF」などをシームレスに混在実行でき、バッチ 1 行試聴にも連動します。
   - **キャラ別の性別指定＆自動初期推定**：読込時に `characters.json` の `gender` や `casting_hint` から初期性別（`男 / 女 / 不明`）を自動推定し、キャラカードのトグルでワンクリック変更・自動保存可能（「📌 キープ」モーダルの初期性別とも連動）。
   - **F0 バンド狙い撃ち＋64次元距離ガード付き Sref 一括割当**：GGUF 内の GMM 事前分布から `speech.exe` 推論なしで音域バンドと 64 次元潜在ベクトル `u` を事前計算（Farthest-Point Sampling）。既存割当を一切壊さず、未割当キャラへ性別帯域に合った被りにくい Sref を一括割当できます（ガチャ温度 `?t=` は `1.00〜1.45`、既定 `1.25`）。
   - **1クリック自動試聴「🎲 性別ガチャ」・「⚡ 個性派ガチャ」・「↩ 戻る」**：
@@ -76,12 +79,14 @@ setup.bat
 Vulkan バックエンドでビルドする場合のコマンド例（Visual Studio 2022 Build Tools + Ninja + Vulkan SDK 環境）：
 ```powershell
 git clone --branch sref --recurse-submodules https://github.com/p1atdev/speech.cpp.git vendor\speech.cpp
+# 声質安定モード（v4.1-Sref / v5-Sref）を有効にする場合は、ビルド前に同梱パッチを適用
+git -C vendor\speech.cpp apply ..\..\patches\speech-cpp-voice-stable.patch
 cmake -S vendor\speech.cpp -B vendor\speech.cpp\build-vulkan -G Ninja `
   -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DGGML_CUDA=OFF -DGGML_OPENMP=OFF
 cmake --build vendor\speech.cpp\build-vulkan --target speech-cli -j
 copy vendor\speech.cpp\build-vulkan\speech.exe bin\speech.exe
 ```
-> **確認**：`bin\speech.exe --version` で `speech.cpp 0.15.1` 以降が表示されることを確認してください。必要なランタイム DLL（`vulkan-1.dll` 等）がシステムにない場合は `bin\` に同梱してください。
+> **確認**：`bin\speech.exe --version` で `speech.cpp 0.15.1` 以降が表示されることを確認してください。必要なランタイム DLL（`vulkan-1.dll` 等）がシステムにない場合は `bin\` に同梱してください。なお、パッチ未適用の `speech.exe` でも `/v1/models` の対応オプション判定により `voice_stable` は自動で安全スキップされます。
 
 #### (3) GGUF モデルの配置先
 以下の GGUF モデルを **`models\gguf\`** フォルダに配置します（`setup.bat` 内の Hugging Face ダウンロード処理でも取得できます）。
@@ -106,13 +111,15 @@ copy vendor\speech.cpp\build-vulkan\speech.exe bin\speech.exe
 1. **「バッチ生成（オーディオブック）」** タブへ切り替えます。
 2. プロジェクトフォルダのパスを入力（または `📁 参照` から選択）して **`📂 読込`** をクリックします。
    - まずは同梱のサンプル [`examples/sample_project`](examples/sample_project) を指定して動作確認できます。
+   - 割当済みキャラが 0 件のプロジェクトでは「新規開始 / 既存プロジェクトから引き継ぐ」の 2 択モーダルが表示され、前巻など別プロジェクトから名前が近いキャラの声設定をまとめて引き継げます（割当済みでも上部の **`📋 別プロジェクトから引き継ぐ`** からいつでも実行可能）。
 
 ### ステップ 3：キャスティングを行う
 1. 読込時に自動推定された各キャラの性別トグル（**`男 / 女 / 不明`**）を必要に応じて調整します。
 2. キャラクターごとに、エンジン・声指定方法（`声ライブラリ` / `Sref` / `ファイルパス (.wav / .speaker.safetensors / .voice.gguf)` / `Voice Caption`）・`Style Caption`・再生速度倍率を設定します。
 3. 登場行数の少ないモブキャラや未割当キャラは、一括バーの **温度 `?t=`**（既定 `1.25`、`1.00〜1.45`）を確認し、**「🎲 未割当モブ(5行以下)にランダムSref割当」** / **「🎲 全未割当にランダムSref割当」** で性別帯域に合った被りにくい Sref をまとめて割り当てられます（既存の割当済みキャラは維持されます）。
 4. 声を引き直したい場合は各キャラ行の **「🎲 性別ガチャ」** または **「⚡ 個性派ガチャ」** をクリックします（`ガチャ後すぐ1行試聴` ON 時は中尺代表セリフを自動生成＆再生）。前の声に戻したいときは **「↩ 戻る」** で再推論なしに復元でき、良い声はそのまま **「📌 キープ」** で声ライブラリへ保存できます。
-5. 設定したら **`💾 キャスティング保存`** を押します（`koe_seed_cast.json` に非破壊保存されます）。
+5. 必要に応じて「3. バッチ生成コントロール」内の **声質安定モード（`地の文` / `セリフ`）** トグルを切り替えます（既定は両方 OFF）。
+6. 設定したら **`💾 キャスティング保存`** を押します（`koe_seed_cast.json` に非破壊保存されます）。
 
 ### ステップ 4：バッチ生成 → WAV / M4A 結合
 1. **「全行（未生成のみ）」** や **「範囲指定」**、**「キャラ別」** を選んでバッチ生成を開始します。
@@ -252,7 +259,11 @@ copy vendor\speech.cpp\build-vulkan\speech.exe bin\speech.exe
 6. **語尾切れ対策と `batch_warnings.json`**
    - 語尾の途中で発話が切れる現象を抑えるため、既定で `default_duration_scale = 1.05` を適用し、さらに生成 WAV 末尾の急激な断絶を検知した場合はシード変更や文分割フォールバックで最大 2 回自動リトライします。
    - リトライ後も末尾断絶の疑いが残った行は `koe_seed_output/batch_warnings.json` に記録されますので、バッチ完了後に必要に応じて個別に再生成してください。
-7. **著作権・声の権利に関するご注意**
+7. **声質安定モード（`v4.1-Sref` / `v5-Sref`）の仕組みと適用範囲**
+   - `patches/speech-cpp-voice-stable.patch` を適用してビルドした `speech.exe` に対し、`voice_stable: true` をリクエスト単位で渡すことで有効化されます（① 推論前半ステップでの Speaker Attention Bias `+0.75`、② 途中ステップでの Speaker CFG Probe による外れシード早期打ち切りリトライ、③ デコード波形の非有限値・異常スパイク保護）。
+   - 通常時は追加推論を行わないため推論時間はほぼ変わらず、`sref:` 指定・参照 WAV・`.speaker.safetensors`・`.voice.gguf` のすべてに適用されます。
+   - `v5-Small (PyTorch)` では対象外（非破壊スキップ）、また未パッチの `speech.exe` を使用している環境でも `/v1/models` の対応オプション判定により自動で安全にスキップされます。
+8. **著作権・声の権利に関するご注意**
    - 本ツールで読み込むテキストデータや参照音声（リファレンス WAV 等）は、必ず権利者の許諾を得た範囲または法律上認められた私的利用の範囲でご利用ください。生成音声の公開・配布を行う場合は、各モデル・素材の利用規約および関連法規をご確認ください。
 
 ---

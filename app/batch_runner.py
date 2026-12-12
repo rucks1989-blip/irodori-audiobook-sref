@@ -122,6 +122,11 @@ class BatchJobManager:
 
         cast_doc = load_or_init_cast(project_dir, raw_chars)
         cast_chars: dict[str, dict[str, Any]] = cast_doc["characters"]
+        voice_stable_cfg = (
+            cast_doc.get("voice_stable")
+            if isinstance(cast_doc.get("voice_stable"), dict)
+            else {"narration": False, "dialogue": False}
+        )
         existing_errors_list = load_batch_errors(project_dir)
         existing_error_ids = {str(e.get("line_id") or "") for e in existing_errors_list if e.get("line_id")}
         existing_warnings_list = load_batch_warnings(project_dir)
@@ -202,8 +207,13 @@ class BatchJobManager:
                 "speaker_id": sid,
                 "speaker_name": sname,
                 "line_type": line_type,
-                "text": text,
+                "voice_stable": bool(
+                    voice_stable_cfg.get("narration", False)
+                    if line_type == "narration"
+                    else voice_stable_cfg.get("dialogue", False)
+                ),
                 "engine": cast_entry["engine"],
+                "text": text,
                 "cast": cast_entry,
                 "output_wav": out_wav,
             }
@@ -342,6 +352,8 @@ class BatchJobManager:
                         line_type=task.get("line_type"),
                         sha256_cache=sha256_cache,
                     )
+                    if task.get("voice_stable"):
+                        req.params["voice_stable"] = True
                     res = self._engine_manager.generate(req)
                     up = res.used_params or {}
                     retries = int(up.get("tail_retry_count") or 0)

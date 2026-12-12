@@ -28,6 +28,15 @@ VALID_ENGINES = ("v4.1-sref", "v5-sref", "v5-small")
 VALID_VOICE_MODES = ("unassigned", "library", "sref", "file", "voice_caption")
 VALID_LIBRARY_USE_MODES = ("auto", "sref", "wav", "voice_caption")
 VALID_CAST_GENDERS = ("male", "female", "unknown")
+DEFAULT_VOICE_STABLE: dict[str, bool] = {"narration": False, "dialogue": False}
+
+
+def normalize_voice_stable(raw: Any) -> dict[str, bool]:
+    src = raw if isinstance(raw, dict) else {}
+    return {
+        "narration": bool(src.get("narration", False)),
+        "dialogue": bool(src.get("dialogue", False)),
+    }
 
 
 def _is_sref_engine(engine: str | None) -> bool:
@@ -372,11 +381,17 @@ def load_or_init_cast(
     return {
         "schema_version": "1.0",
         "updated_at": saved_meta.get("updated_at"),
+        "voice_stable": normalize_voice_stable(saved_meta.get("voice_stable")),
         "characters": merged_chars,
     }
 
 
-def save_cast(project_dir: Path, characters_map: dict[str, Any]) -> dict[str, Any]:
+def save_cast(
+    project_dir: Path,
+    characters_map: dict[str, Any],
+    *,
+    voice_stable: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     normalized_chars: dict[str, dict[str, Any]] = {}
     for cid, raw_entry in (characters_map or {}).items():
         clean_id = str(cid or "").strip()
@@ -386,12 +401,26 @@ def save_cast(project_dir: Path, characters_map: dict[str, Any]) -> dict[str, An
             raw_entry if isinstance(raw_entry, dict) else {}
         )
 
+    cast_path = project_dir / CAST_FILENAME
+    if voice_stable is None:
+        existing_vs: Any = None
+        if cast_path.is_file():
+            try:
+                raw_existing = json.loads(cast_path.read_text(encoding="utf-8"))
+                if isinstance(raw_existing, dict):
+                    existing_vs = raw_existing.get("voice_stable")
+            except Exception:
+                existing_vs = None
+        normalized_vs = normalize_voice_stable(existing_vs)
+    else:
+        normalized_vs = normalize_voice_stable(voice_stable)
+
     payload = {
         "schema_version": "1.0",
         "updated_at": datetime.now(timezone.utc).astimezone().isoformat(),
+        "voice_stable": normalized_vs,
         "characters": normalized_chars,
     }
-    cast_path = project_dir / CAST_FILENAME
     tmp_path = cast_path.with_name(f".{CAST_FILENAME}.tmp")
     tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp_path.replace(cast_path)
@@ -679,6 +708,7 @@ def load_project_summary(project_dir: Path) -> dict[str, Any]:
         "project_id": chars_meta.get("project_id") or lines_meta.get("project_id") or project_dir.name,
         "cast_file": str(project_dir / CAST_FILENAME),
         "cast_exists": (project_dir / CAST_FILENAME).is_file(),
+        "voice_stable": cast_doc["voice_stable"],
         "output_dir": str(output_root),
         "stats": {
             "total_lines": total_lines,
