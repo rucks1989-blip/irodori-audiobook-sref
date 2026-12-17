@@ -144,6 +144,10 @@ def save_to_library(
     gender: str = "other",
     favorite: bool = False,
     memo: str = "",
+    *,
+    save_as_wav_ref: bool = False,
+    source_character_id: str | None = None,
+    source_character_name: str | None = None,
 ) -> dict[str, Any]:
     if gender not in VALID_GENDERS:
         raise ValueError(f"Invalid gender: {gender}")
@@ -178,8 +182,35 @@ def save_to_library(
     ref_saved_file: str | None = None
     ref_saved_path: str | None = None
 
-    if ref_kind in ("wav", "speaker_embed", "voice_gguf") and ref_source == "upload" and ref_temp_path:
-        persisted = _persist_reference_file(str(ref_temp_path), str(ref_kind), ref_sha256)
+    if save_as_wav_ref:
+        ref_kind = None
+        ref_source = None
+        ref_filename = None
+        ref_library_id = None
+        ref_sha256 = None
+        ref_saved_file = None
+        ref_saved_path = None
+    elif ref_kind in ("wav", "speaker_embed", "voice_gguf") and (
+        ref_source == "upload" or ref_kind in ("speaker_embed", "voice_gguf")
+    ):
+        persisted = (
+            _persist_reference_file(str(ref_temp_path), str(ref_kind), ref_sha256)
+            if ref_temp_path
+            else None
+        )
+        if persisted is None and ref_library_id and ref_kind in ("speaker_embed", "voice_gguf"):
+            try:
+                parent_item = get_library_item(str(ref_library_id))
+                parent_saved = parent_item.get("ref_saved_file")
+                parent_path = (
+                    (LIBRARY_REFS_DIR / Path(str(parent_saved)).name)
+                    if parent_saved
+                    else (Path(str(parent_item["ref_saved_path"])) if parent_item.get("ref_saved_path") else None)
+                )
+                if parent_path is not None and parent_path.is_file():
+                    persisted = _persist_reference_file(str(parent_path), str(ref_kind), ref_sha256)
+            except Exception:
+                persisted = None
         if persisted is not None:
             dst_ref, digest = persisted
             ref_saved_file = dst_ref.name
@@ -187,7 +218,7 @@ def save_to_library(
             ref_sha256 = digest
 
     item_id = uuid.uuid4().hex[:12]
-    record = {
+    record: dict[str, Any] = {
         "id": item_id,
         "name": (name or "").strip() or dst_wav.stem,
         "gender": gender,
@@ -201,9 +232,9 @@ def save_to_library(
         "engine": meta.get("engine"),
         "model_id": meta.get("model_id"),
         "text": meta.get("text"),
-        "voice_caption": meta.get("voice_caption"),
+        "voice_caption": None if save_as_wav_ref else meta.get("voice_caption"),
         "style_caption": meta.get("style_caption"),
-        "sref": meta.get("sref"),
+        "sref": None if save_as_wav_ref else meta.get("sref"),
         "ref_kind": ref_kind,
         "ref_filename": ref_filename,
         "ref_source": ref_source,
@@ -213,6 +244,15 @@ def save_to_library(
         "ref_saved_path": ref_saved_path,
         "params": meta.get("params") or {},
     }
+    if save_as_wav_ref:
+        record["saved_as_wav_ref"] = True
+        record["source_engine"] = meta.get("engine")
+        if meta.get("sref"):
+            record["source_sref"] = meta.get("sref")
+        if source_character_id:
+            record["source_character_id"] = source_character_id
+        if source_character_name:
+            record["source_character_name"] = source_character_name
     dst_json.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     record["audio_url"] = f"/api/library/{item_id}/audio"
     return record

@@ -5,18 +5,61 @@
   const SREF_V4_MAX_WAV_SECONDS = 30.0;
   const SREF_V5_MAX_WAV_SECONDS = 120.0;
   const SREF_MAX_WAV_BYTES = 25 * 1024 * 1024;
+  const PDD_ENGINES = new Set([
+    "v5-pdd4-gpu",
+    "v5-pdd4-cpu",
+    "v5-pdd2-gpu",
+    "v5-pdd2-cpu",
+  ]);
+  const CPU_ENGINES = new Set(["v5-pdd4-cpu", "v5-pdd2-cpu"]);
+  const ALL_ENGINES = new Set([
+    "v5-small",
+    "v4.1-sref",
+    "v5-sref",
+    "v5-pdd4-gpu",
+    "v5-pdd4-cpu",
+    "v5-pdd2-gpu",
+    "v5-pdd2-cpu",
+  ]);
 
   function isSrefEngine(engine) {
     return engine === "v4.1-sref" || engine === "v5-sref";
   }
 
+  function isPddEngine(engine) {
+    return PDD_ENGINES.has(engine);
+  }
+
+  function isCpuEngine(engine) {
+    return CPU_ENGINES.has(engine);
+  }
+
+  function supportsVoiceCaption(engine) {
+    return engine === "v5-small" || isPddEngine(engine);
+  }
+
   function supportsV5Tags(engine) {
-    return engine === "v5-small" || engine === "v5-sref";
+    return engine === "v5-small" || engine === "v5-sref" || isPddEngine(engine);
+  }
+
+  function configKeyForEngine(engine) {
+    if (engine === "v5-small") return "v5";
+    if (engine === "v4.1-sref") return "sref";
+    if (engine === "v5-sref") return "v5_sref";
+    if (engine === "v5-pdd4-gpu") return "v5_pdd4_gpu";
+    if (engine === "v5-pdd4-cpu") return "v5_pdd4_cpu";
+    if (engine === "v5-pdd2-gpu") return "v5_pdd2_gpu";
+    if (engine === "v5-pdd2-cpu") return "v5_pdd2_cpu";
+    return null;
   }
 
   function engineBadgeLabel(engine) {
     if (engine === "v5-small") return "v5-Small (PyTorch BF16)";
     if (engine === "v5-sref") return "v5-Sref (speech.cpp)";
+    if (engine === "v5-pdd4-gpu") return "v5-pdd4 (GPU / Vulkan 4step)";
+    if (engine === "v5-pdd4-cpu") return "v5-pdd4 (CPU 4step / VRAM 0)";
+    if (engine === "v5-pdd2-gpu") return "v5-pdd2 (GPU / Vulkan 2step)";
+    if (engine === "v5-pdd2-cpu") return "v5-pdd2 (CPU 2step / VRAM 0)";
     return "v4.1-Sref (speech.cpp)";
   }
 
@@ -26,6 +69,7 @@
     engine: "v5-small", // "v5-small" | "v4.1-sref" | "v5-sref"
     voiceInputMode: "standard", // "standard" | "ref_file"
     refFile: null,
+    refCacheReady: null,
     isGenerating: false,
     srefMode: "single", // "single" | "blend" | "gacha"
     config: null,
@@ -118,7 +162,7 @@
   }
 
   function expectedGenForEngine(engine) {
-    if (engine === "v5-small" || engine === "v5-sref") return "v5";
+    if (engine === "v5-small" || engine === "v5-sref" || isPddEngine(engine)) return "v5";
     if (engine === "v4.1-sref") return "v4.1";
     return null;
   }
@@ -150,7 +194,7 @@
       return null;
     }
 
-    const engLabel = state.engine === "v5-sref" ? "v5-Sref" : "v4.1-Sref";
+    const engLabel = engineBadgeLabel(state.engine);
     const expectedGen = expectedGenForEngine(state.engine);
     if (kind === "speaker_embed") {
       if (typeof state.refFile.speaker_dim === "number" && state.refFile.speaker_dim !== 768) {
@@ -184,7 +228,7 @@
     if (kind === "wav") {
       const dur = state.refFile.duration_sec;
       const sizeBytes = state.refFile.size_bytes;
-      const maxSec = state.engine === "v5-sref" ? SREF_V5_MAX_WAV_SECONDS : SREF_V4_MAX_WAV_SECONDS;
+      const maxSec = state.engine === "v4.1-sref" ? SREF_V4_MAX_WAV_SECONDS : SREF_V5_MAX_WAV_SECONDS;
       const reasons = [];
       if (typeof dur === "number" && dur > maxSec) {
         reasons.push(`長さ ${dur.toFixed(1)}秒（上限 ${maxSec.toFixed(1)}秒）`);
@@ -200,11 +244,11 @@
           message: `このWAVは speech.cpp (${engLabel}) の上限を超えています（${reasons.join(" / ")}）。${Math.round(maxSec)}秒・25MB以内のWAVを使用するか、v5-Small モードへ切り替えてください。`,
         };
       }
-      if (state.engine === "v5-sref" && typeof dur === "number" && dur > SREF_V4_MAX_WAV_SECONDS) {
+      if ((state.engine === "v5-sref" || isPddEngine(state.engine)) && typeof dur === "number" && dur > SREF_V4_MAX_WAV_SECONDS) {
         return {
           blocked: false,
           suggestV5: false,
-          message: `このWAVは ${dur.toFixed(1)}秒（30秒超）です。v5-Sref では上限（120秒・25MB）内のためそのまま生成できます（推奨は5〜30秒前後）。`,
+          message: `このWAVは ${dur.toFixed(1)}秒（30秒超）です。${engLabel} では上限（120秒・25MB）内のためそのまま生成できます（推奨は5〜30秒前後）。`,
         };
       }
     }
@@ -217,6 +261,7 @@
     const audioWrap = $("refAudioPreviewWrap");
     const audioEl = $("refAudioPreview");
     const silenceWarnEl = $("refSilenceWarning");
+    const cacheBadgeEl = $("refCacheStatusBadge");
 
     if (!ref) {
       loadedCard.classList.add("hidden");
@@ -225,6 +270,10 @@
       if (silenceWarnEl) {
         silenceWarnEl.classList.add("hidden");
         silenceWarnEl.textContent = "";
+      }
+      if (cacheBadgeEl) {
+        cacheBadgeEl.classList.add("hidden");
+        cacheBadgeEl.textContent = "";
       }
       return;
     }
@@ -279,23 +328,66 @@
       audioWrap.classList.add("hidden");
       audioEl.removeAttribute("src");
     }
+    refreshRefCacheStatus();
+  }
+
+  let refCacheReqSeq = 0;
+  async function refreshRefCacheStatus() {
+    const cacheBadgeEl = $("refCacheStatusBadge");
+    if (!cacheBadgeEl) return;
+    const ref = state.refFile;
+    if (!ref || ref.kind !== "speaker_embed") {
+      state.refCacheReady = null;
+      cacheBadgeEl.classList.add("hidden");
+      cacheBadgeEl.textContent = "";
+      return;
+    }
+    if (state.engine === "v5-small") {
+      state.refCacheReady = true;
+      cacheBadgeEl.textContent = "PyTorch 直接読込（変換不要）";
+      cacheBadgeEl.classList.remove("hidden");
+      return;
+    }
+    const seq = ++refCacheReqSeq;
+    const engineSnapshot = state.engine;
+    try {
+      const info = await apiJson(
+        `/api/references/voice-cache-status?engine=${encodeURIComponent(engineSnapshot)}&ref_id=${encodeURIComponent(ref.ref_id)}`
+      );
+      if (seq !== refCacheReqSeq || state.refFile?.ref_id !== ref.ref_id || state.engine !== engineSnapshot) {
+        return;
+      }
+      state.refCacheReady = Boolean(info.cached);
+      const bucket = info.cache_bucket || engineSnapshot;
+      cacheBadgeEl.textContent = info.cached
+        ? `変換キャッシュ済 (${bucket})`
+        : `初回生成時に自動変換 (${bucket})`;
+      cacheBadgeEl.classList.remove("hidden");
+    } catch {
+      if (seq !== refCacheReqSeq) return;
+      state.refCacheReady = null;
+      cacheBadgeEl.classList.add("hidden");
+      cacheBadgeEl.textContent = "";
+    }
   }
 
   function syncVoiceModeUi() {
     const isV5 = state.engine === "v5-small";
     const isV5Sref = state.engine === "v5-sref";
+    const isPdd = isPddEngine(state.engine);
+    const hasVoiceCaption = supportsVoiceCaption(state.engine);
     const hasV5Tags = supportsV5Tags(state.engine);
     const isRef = state.voiceInputMode === "ref_file";
 
     document.querySelectorAll("#voiceInputModeTabs .subtab").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.voiceMode === state.voiceInputMode);
     });
-    $("tabVoiceStandard").textContent = isV5
+    $("tabVoiceStandard").textContent = hasVoiceCaption
       ? "Voice Caption 指定"
       : "Sref 指定（シード / ブレンド / ガチャ）";
 
-    $("v5VoicePanel").classList.toggle("hidden", !isV5 || isRef);
-    $("srefVoicePanel").classList.toggle("hidden", isV5 || isRef);
+    $("v5VoicePanel").classList.toggle("hidden", !hasVoiceCaption || isRef);
+    $("srefVoicePanel").classList.toggle("hidden", hasVoiceCaption || isRef);
     $("refFileVoicePanel").classList.toggle("hidden", !isRef);
 
     if (isRef) {
@@ -306,7 +398,9 @@
     }
 
     $("voiceHint").textContent = isRef
-      ? "参照用の .wav / .speaker.safetensors / .voice.gguf で声質を固定し、下の Style やセリフを変えて生成できます。"
+      ? "参照用の .wav / .speaker.safetensors / .voice.gguf（または右のライブラリ「🎙 参照にセット」）で声質を固定し、下の Style やセリフを変えて生成できます。"
+      : isPdd
+      ? "Voice Caption（言葉での声指定）または「ファイル参照」タブ（WAV / .speaker.safetensors / .voice.gguf）の両方に対応しています。"
       : isV5
       ? "性別タブと属性チップから Voice Caption の下書きを自動合成できます（直接編集も可能）。"
       : isV5Sref
@@ -315,21 +409,32 @@
 
     $("refEngineNotice").textContent = isV5
       ? "v5-Small モード: .wav（ボイスクローン）と .speaker.safetensors（Speaker Inversion）に対応しています。"
+      : isPdd
+      ? `${engineBadgeLabel(state.engine)}: .wav（120秒以内・25MB以内）、.speaker.safetensors（自動変換キャッシュ対応）、.voice.gguf に対応しています（左タブで Voice Caption 指定も可）。`
       : isV5Sref
       ? "v5-Sref (speech.cpp) モード: .wav（120秒以内・25MB以内）、.speaker.safetensors（自動変換キャッシュ対応）、.voice.gguf に対応しています。"
       : "v4.1-Sref (speech.cpp) モード: .wav（30秒以内・25MB以内）、.speaker.safetensors（v4.1系用・自動変換キャッシュ対応）、.voice.gguf に対応しています。";
 
+    document.querySelectorAll(".steps-param").forEach((el) => {
+      el.classList.toggle("hidden", isPdd);
+    });
+    document.querySelectorAll(".cfg-param").forEach((el) => {
+      el.classList.toggle("hidden", isPdd);
+    });
+    document.querySelectorAll(".pdd-only-param").forEach((el) => {
+      el.classList.toggle("hidden", !isPdd);
+    });
     document.querySelectorAll(".v5-only-param").forEach((el) => {
       el.classList.toggle("hidden", !isV5);
     });
     document.querySelectorAll(".v5-tag-param").forEach((el) => {
-      el.classList.toggle("hidden", !hasV5Tags);
+      el.classList.toggle("hidden", !hasV5Tags || isPdd);
     });
     document.querySelectorAll(".v5-caption-only-param").forEach((el) => {
-      el.classList.toggle("hidden", !isV5 || isRef);
+      el.classList.toggle("hidden", !isV5 || isRef || isPdd);
     });
     document.querySelectorAll(".ref-or-sref-param").forEach((el) => {
-      el.classList.toggle("hidden", isV5 && !isRef);
+      el.classList.toggle("hidden", (isV5 && !isRef) || isPdd);
     });
 
     const compat = getRefCompatibilityIssue();
@@ -348,6 +453,8 @@
 
   function syncEngineUi() {
     const isV5 = state.engine === "v5-small";
+    const isSref = isSrefEngine(state.engine);
+    const isPdd = isPddEngine(state.engine);
     const hasV5Tags = supportsV5Tags(state.engine);
     document.querySelectorAll("#engineSwitch .engine-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.engine === state.engine);
@@ -359,11 +466,17 @@
       : "2. Style（演技枠・--instructions）";
     const vsCb = $("paramVoiceStable");
     if (vsCb) {
-      vsCb.disabled = isV5;
+      vsCb.disabled = !isSref;
     }
     const vsNote = $("voiceStableEngineNote");
     if (vsNote) {
-      vsNote.classList.toggle("hidden", !isV5);
+      vsNote.classList.toggle("hidden", isSref);
+    }
+    const decSel = $("paramCodecDecoder");
+    if (decSel && isPdd && state.config) {
+      const cfgKey = configKeyForEngine(state.engine);
+      const cfgVal = cfgKey ? state.config[cfgKey]?.codec_decoder : null;
+      if (cfgVal) decSel.value = cfgVal;
     }
     syncVoiceModeUi();
   }
@@ -433,6 +546,36 @@
       await setLoadedReference(data);
     } catch (err) {
       showError(`参照ファイル読み込みエラー: ${err.message}`);
+    }
+  }
+
+  async function browseLocalReferenceFile() {
+    showError(null);
+    const btn = $("btnBrowseLocalRefFile");
+    const origText = btn ? btn.textContent : "";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "選択中...";
+    }
+    try {
+      const pick = await apiJson("/api/batch/browse-file", {
+        method: "POST",
+        body: JSON.stringify({ engine: state.engine }),
+      });
+      if (!pick.cancelled && pick.path) {
+        const refData = await apiJson("/api/references/from-local-path", {
+          method: "POST",
+          body: JSON.stringify({ path: pick.path }),
+        });
+        await setLoadedReference(refData);
+      }
+    } catch (err) {
+      showError(`ローカル参照ファイル読み込みエラー: ${err.message}`);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
     }
   }
 
@@ -791,6 +934,16 @@
     const parsedSeed = seedRaw === "" ? null : parseInt(seedRaw, 10);
     const durRaw = $("paramDurationScale").value.trim();
     const isRef = state.voiceInputMode === "ref_file";
+    if (isPddEngine(state.engine)) {
+      const params = {
+        seed: parsedSeed !== null && Number.isFinite(parsedSeed) ? parsedSeed : null,
+        codec_decoder: $("paramCodecDecoder")?.value || "w384-48k",
+      };
+      if (durRaw !== "") {
+        params.duration_scale = safeNumber(durRaw, 1.0);
+      }
+      return params;
+    }
     const params = {
       seed: parsedSeed !== null && Number.isFinite(parsedSeed) ? parsedSeed : null,
       num_steps: Math.max(1, Math.round(safeNumber($("paramSteps").value || "40", 40))),
@@ -820,7 +973,7 @@
         params.cfg_scale_style = safeNumber($("paramCfgStyle").value || "5.0", 5.0);
       }
     }
-    if (state.engine !== "v5-small" && $("paramVoiceStable")?.checked) {
+    if (isSrefEngine(state.engine) && $("paramVoiceStable")?.checked) {
       params.voice_stable = true;
     }
     return params;
@@ -837,8 +990,17 @@
     $("resultDownloadLink").download = `koe_${data.generation_id}.wav`;
     const refNote = data.ref_filename ? ` | 参照: ${data.ref_filename}` : "";
     const vsNote = data.used_params?.voice_stable ? " | 声質安定ON" : "";
+    const decNote = data.used_params?.codec_decoder ? ` | Decoder: ${data.used_params.codec_decoder}` : "";
+    const devNote = data.used_params?.device ? ` (${data.used_params.device})` : "";
+    const embedNote =
+      data.ref_kind === "speaker_embed" && typeof data.used_params?.voice_gguf_cache_hit === "boolean"
+        ? data.used_params.voice_gguf_cache_hit
+          ? " | Embedキャッシュ済"
+          : " | Embed新規変換"
+        : "";
+    const rtfx = data.elapsed_sec > 0 ? (data.duration_sec / data.elapsed_sec).toFixed(2) : "-";
     $("resultMeta").textContent =
-      `Engine: ${data.engine}${refNote}${vsNote} | 時間: ${data.duration_sec}s | 推論: ${data.elapsed_sec}s | ${data.sample_rate}Hz`;
+      `Engine: ${data.engine}${devNote}${decNote}${refNote}${vsNote}${embedNote} | 時間: ${data.duration_sec}s | 推論: ${data.elapsed_sec}s (RTFx ${rtfx}x) | ${data.sample_rate}Hz`;
     $("saveFeedback").textContent = "";
     if (!$("saveName").value.trim()) {
       if (data.ref_filename) {
@@ -859,7 +1021,7 @@
     const isRef = state.voiceInputMode === "ref_file";
     if (isRef) {
       if (!state.refFile) {
-        showError("参照ファイル（.wav / .speaker.safetensors / .voice.gguf）を選択してください。");
+        showError("参照ファイル（.wav / .speaker.safetensors / .voice.gguf）または声ライブラリの「🎙 参照にセット」を指定してください。");
         return;
       }
       const compat = getRefCompatibilityIssue();
@@ -873,21 +1035,34 @@
         showError(srefErr);
         return;
       }
+    } else if (isPddEngine(state.engine)) {
+      if (!$("voiceCaptionInput").value.trim()) {
+        showError("Voice Caption（言葉での声指定）を入力するか、「ファイル参照」タブから参照音声を指定してください。");
+        return;
+      }
     }
 
-    const proceed = await ensureVramReadyBeforeInference();
+    const proceed = isCpuEngine(state.engine) ? true : await ensureVramReadyBeforeInference();
     if (!proceed) return;
 
     const spinner = $("generateSpinner");
+    const defaultSpinnerText = "推論中...（初回はモデル読込に時間がかかります）";
     state.isGenerating = true;
     syncVoiceModeUi();
+    if (isRef && state.refFile?.kind === "speaker_embed" && state.engine !== "v5-small") {
+      spinner.textContent = state.refCacheReady
+        ? "推論中...（Embedキャッシュ使用）"
+        : `.speaker.safetensors を ${engineBadgeLabel(state.engine)} 用 .voice.gguf へ初回変換して推論中...`;
+    } else {
+      spinner.textContent = defaultSpinnerText;
+    }
     spinner.classList.remove("hidden");
 
     try {
       const payload = {
         engine: state.engine,
         text: $("ttsTextInput").value,
-        voice_caption: state.engine === "v5-small" && !isRef ? $("voiceCaptionInput").value : null,
+        voice_caption: supportsVoiceCaption(state.engine) && !isRef ? $("voiceCaptionInput").value : null,
         style_caption: $("styleCaptionInput").value,
         sref: isSrefEngine(state.engine) && !isRef ? $("srefFinalInput").value.trim() : null,
         ref_id: isRef && state.refFile ? state.refFile.ref_id : null,
@@ -898,10 +1073,12 @@
         body: JSON.stringify(payload),
       });
       showGenerationResult(res);
+      refreshRefCacheStatus();
     } catch (err) {
       showError(`音声生成エラー: ${err.message}`);
     } finally {
       state.isGenerating = false;
+      spinner.textContent = defaultSpinnerText;
       spinner.classList.add("hidden");
       syncVoiceModeUi();
       refreshStatus();
@@ -1070,22 +1247,25 @@
         item.gender === "male" ? "男性" : item.gender === "female" ? "女性" : "その他";
       const genderClass =
         item.gender === "male" ? "tag-male" : item.gender === "female" ? "tag-female" : "";
-      const voiceSummary =
-        item.ref_kind === "wav"
-          ? `参照WAV: ${item.ref_filename || "-"}`
-          : item.ref_kind === "speaker_embed"
-          ? `参照Embed: ${item.ref_filename || "-"}`
-          : item.ref_kind === "voice_gguf"
-          ? `参照Voice GGUF: ${item.ref_filename || "-"}`
-          : isSrefEngine(item.engine)
-          ? `sref: ${item.sref || "-"}`
-          : `Voice: ${item.voice_caption || "（未指定）"}`;
-      const refKindBadge =
-        item.ref_kind === "wav"
-          ? "参照WAV"
-          : item.ref_kind === "voice_gguf"
-          ? "参照Voice"
-          : "参照Embed";
+      const voiceSummary = item.saved_as_wav_ref
+        ? `保存WAV参照${item.source_sref ? ` (元: ${item.source_sref})` : ""}`
+        : item.ref_kind === "wav"
+        ? `参照WAV: ${item.ref_filename || "-"}`
+        : item.ref_kind === "speaker_embed"
+        ? `参照Embed: ${item.ref_filename || "-"}`
+        : item.ref_kind === "voice_gguf"
+        ? `参照Voice GGUF: ${item.ref_filename || "-"}`
+        : isSrefEngine(item.engine)
+        ? `sref: ${item.sref || "-"}`
+        : `Voice: ${item.voice_caption || "（未指定）"}`;
+      const refKindBadge = item.saved_as_wav_ref
+        ? "WAV版"
+        : item.ref_kind === "wav"
+        ? "参照WAV"
+        : item.ref_kind === "voice_gguf"
+        ? "参照Voice"
+        : "参照Embed";
+      const showRefBadge = Boolean(item.ref_kind || item.saved_as_wav_ref);
       const styleSummary = item.style_caption ? ` | Style: ${item.style_caption}` : "";
       const srefEntries =
         isSrefEngine(item.engine) && item.sref ? extractSeedsFromSref(item.sref) : [];
@@ -1097,7 +1277,7 @@
             <div class="lib-badges">
               <span class="tag-badge ${genderClass}">${genderLabel}</span>
               <span class="tag-badge tag-engine">${escapeHtml(item.engine)}</span>
-              ${item.ref_kind ? `<span class="tag-badge">${refKindBadge}</span>` : ""}
+              ${showRefBadge ? `<span class="tag-badge">${refKindBadge}</span>` : ""}
               <span class="tag-badge">${item.duration_sec}s / ${item.sample_rate}Hz</span>
             </div>
           </div>
@@ -1108,6 +1288,7 @@
         <audio controls src="${item.audio_url}" class="audio-player"></audio>
         <div class="lib-actions">
           <button type="button" class="btn btn-secondary btn-xs btn-use-as-ref">🎙 参照にセット</button>
+          ${item.ref_kind === "speaker_embed" && !item.saved_as_wav_ref ? `<button type="button" class="btn btn-secondary btn-xs btn-use-embed-ref" title="現在のエンジン（PDD4/PDD2含む）を維持したまま原本 .speaker.safetensors を参照にセット">🧬 Embedを参照にセット</button>` : ""}
           <button type="button" class="btn btn-secondary btn-xs btn-apply">設定を再現</button>
           ${srefEntries.length > 0 ? `<button type="button" class="btn btn-ghost btn-xs btn-lib-blend">＋ブレンドに追加</button>` : ""}
           <button type="button" class="btn btn-ghost btn-xs btn-copy-path">WAVパスコピー</button>
@@ -1129,18 +1310,40 @@
         setReferenceFromLibrary(item.id);
       });
 
+      const useEmbedBtn = card.querySelector(".btn-use-embed-ref");
+      if (useEmbedBtn) {
+        useEmbedBtn.addEventListener("click", async () => {
+          showError(null);
+          try {
+            await restoreReferenceFromItem(item.id);
+            $("refFileVoicePanel").scrollIntoView({ behavior: "smooth", block: "nearest" });
+          } catch (err) {
+            showError(`Embedの復元に失敗しました: ${err.message}`);
+          }
+        });
+      }
+
       card.querySelector(".btn-apply").addEventListener("click", async () => {
         showError(null);
-        state.engine =
-          item.engine === "v5-sref" || item.engine === "v4.1-sref" ? item.engine : "v5-small";
+        state.engine = ALL_ENGINES.has(item.engine) ? item.engine : "v5-small";
         $("styleCaptionInput").value = item.style_caption || "";
         if (item.text) $("ttsTextInput").value = item.text;
         if (item.params && item.params.cfg_scale_tag !== undefined) {
           $("paramCfgTag").value = item.params.cfg_scale_tag;
         }
+        if (item.params && item.params.codec_decoder && $("paramCodecDecoder")) {
+          $("paramCodecDecoder").value = item.params.codec_decoder;
+        }
         if (item.gender === "male" || item.gender === "female") {
           state.genderTab = item.gender;
           syncGenderUi();
+        }
+
+        if (item.saved_as_wav_ref) {
+          state.voiceInputMode = "ref_file";
+          syncEngineUi();
+          await setReferenceFromLibrary(item.id);
+          return;
         }
 
         if (
@@ -1161,7 +1364,7 @@
 
         state.voiceInputMode = "standard";
         syncEngineUi();
-        if (state.engine === "v5-small") {
+        if (supportsVoiceCaption(state.engine)) {
           $("voiceCaptionInput").value = item.voice_caption || "";
         } else {
           const srefStr = item.sref || "sref:12345";
@@ -1232,8 +1435,13 @@
       } else {
         $("gpuStatusPill").textContent = "VRAM: N/A";
       }
+      const conv = st.engine_status?.conversion;
       const active = st.engine_status?.active_engine;
-      $("engineStatusPill").textContent = active ? `ロード中: ${active}` : "Model: 未ロード";
+      if (conv && conv.active) {
+        $("engineStatusPill").textContent = `Embed変換中: ${conv.engine} (${conv.filename || ""})`;
+      } else {
+        $("engineStatusPill").textContent = active ? `ロード中: ${active}` : "Model: 未ロード";
+      }
 
       const cur = st.engine_status?.engines?.[state.engine];
       if (cur && !cur.installed && cur.install_error) {
@@ -1341,6 +1549,19 @@
     $("cfgV5SrefDefaultDurScale").value = Number(v5SrefCfg.default_duration_scale ?? 1.05).toFixed(2);
     $("cfgV5SrefTailGuard").checked = v5SrefCfg.tail_guard_enabled !== false;
     $("cfgV5SrefKeepTail").checked = Boolean(v5SrefCfg.keep_tail);
+    const pddCfg = cfg.v5_pdd4_gpu || {};
+    if ($("cfgPddCodecDecoder")) {
+      $("cfgPddCodecDecoder").value = pddCfg.codec_decoder || "w384-48k";
+    }
+    if ($("cfgPddDefaultDurScale")) {
+      $("cfgPddDefaultDurScale").value = Number(pddCfg.default_duration_scale ?? 1.05).toFixed(2);
+    }
+    if ($("cfgPddAutoSplitMulti")) {
+      $("cfgPddAutoSplitMulti").checked = pddCfg.auto_split_multi_sentence !== false;
+    }
+    if ($("cfgPddTailGuard")) {
+      $("cfgPddTailGuard").checked = pddCfg.tail_guard_enabled !== false;
+    }
     $("settingsFeedback").textContent = "";
     renderMonitoredProcesses();
     $("settingsModal").classList.remove("hidden");
@@ -1352,7 +1573,7 @@
     try {
       const cfg = await apiJson("/api/config");
       state.config = cfg;
-      if (cfg.default_engine === "v4.1-sref" || cfg.default_engine === "v5-sref") {
+      if (ALL_ENGINES.has(cfg.default_engine)) {
         state.engine = cfg.default_engine;
       } else {
         state.engine = "v5-small";
@@ -1411,6 +1632,13 @@
       e.stopPropagation();
       refFileInput.click();
     });
+    const browseLocalRefBtn = $("btnBrowseLocalRefFile");
+    if (browseLocalRefBtn) {
+      browseLocalRefBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        browseLocalReferenceFile();
+      });
+    }
     refDropzone.addEventListener("click", () => refFileInput.click());
     refDropzone.addEventListener("keydown", (e) => {
       if (e.key === "Enter" || e.key === " ") {
@@ -1582,8 +1810,18 @@
         const pauseVal = parseFloat($("cfgSrefSentencePause").value || "0.30");
         const srefDurVal = parseFloat($("cfgSrefDefaultDurScale").value || "1.05");
         const v5DurVal = parseFloat($("cfgV5SrefDefaultDurScale").value || "1.05");
+        const pddDurVal = parseFloat($("cfgPddDefaultDurScale")?.value || "1.05");
         const clampDur = (v) => (Number.isFinite(v) ? Math.max(1.0, Math.min(1.15, Number(v.toFixed(2)))) : 1.05);
         const srefSplitMode = $("cfgSrefSplitMode").value || "off";
+        const pddDecoder = $("cfgPddCodecDecoder")?.value || "w384-48k";
+        const pddAutoSplit = $("cfgPddAutoSplitMulti") ? $("cfgPddAutoSplitMulti").checked : true;
+        const pddTailGuard = $("cfgPddTailGuard") ? $("cfgPddTailGuard").checked : true;
+        const pddPatch = {
+          codec_decoder: pddDecoder,
+          default_duration_scale: clampDur(pddDurVal),
+          auto_split_multi_sentence: pddAutoSplit,
+          tail_guard_enabled: pddTailGuard,
+        };
         const updated = await apiJson("/api/config", {
           method: "PATCH",
           body: JSON.stringify({
@@ -1610,9 +1848,16 @@
               tail_guard_enabled: $("cfgV5SrefTailGuard").checked,
               keep_tail: $("cfgV5SrefKeepTail").checked,
             },
+            v5_pdd4_gpu: pddPatch,
+            v5_pdd4_cpu: pddPatch,
+            v5_pdd2_gpu: pddPatch,
+            v5_pdd2_cpu: pddPatch,
           }),
         });
         state.config = updated;
+        if ($("paramCodecDecoder") && isPddEngine(state.engine)) {
+          $("paramCodecDecoder").value = pddDecoder;
+        }
         if (typeof window.KoeSeedBatchSyncConfig === "function") {
           window.KoeSeedBatchSyncConfig(updated);
         }

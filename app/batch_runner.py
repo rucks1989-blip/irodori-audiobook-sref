@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import threading
 import time
 import uuid
@@ -23,6 +24,7 @@ from .batch_project import (
     save_batch_warnings,
 )
 from .engines.manager import EngineManager
+from .engines.registry import all_engine_specs
 
 
 class JobConflictError(RuntimeError):
@@ -68,6 +70,9 @@ class BatchJobManager:
             "tail_retry_attempts": 0,
             "warning_count": 0,
             "warnings": [],
+            "last_line_elapsed_sec": None,
+            "last_line_duration_sec": None,
+            "engine_timings": {},
             "last_message": "",
             "_started_mono": None,
         }
@@ -168,9 +173,9 @@ class BatchJobManager:
         skipped_existing = 0
         skipped_unassigned = 0
         unassigned_speakers: set[str] = set()
-        v41_sref_queue: list[dict[str, Any]] = []
-        v5_sref_queue: list[dict[str, Any]] = []
-        v5_queue: list[dict[str, Any]] = []
+        queues_by_engine: dict[str, list[dict[str, Any]]] = {
+            spec.engine_id: [] for spec in sorted(all_engine_specs(), key=lambda s: s.batch_order)
+        }
 
         for idx in selected_indices:
             line = raw_lines[idx]
@@ -217,14 +222,14 @@ class BatchJobManager:
                 "cast": cast_entry,
                 "output_wav": out_wav,
             }
-            if cast_entry["engine"] == "v5-small":
-                v5_queue.append(task)
-            elif cast_entry["engine"] == "v5-sref":
-                v5_sref_queue.append(task)
-            else:
-                v41_sref_queue.append(task)
+            queues_by_engine.setdefault(cast_entry["engine"], []).append(task)
 
-        ordered_queue = v41_sref_queue + v5_sref_queue + v5_queue
+        ordered_queue: list[dict[str, Any]] = []
+        engine_summary_parts: list[str] = []
+        for eid, q_items in queues_by_engine.items():
+            if q_items:
+                ordered_queue.extend(q_items)
+                engine_summary_parts.append(f"{eid} {len(q_items)}件")
         if not ordered_queue and skipped_existing == 0:
             raise ValueError(
                 "対象範囲に声割当済みの有効な行がありません。キャスティング一覧で声を割り当ててください。"
@@ -280,7 +285,7 @@ class BatchJobManager:
                 "warnings": list(existing_warnings_list),
                 "last_message": (
                     f"開始: 生成対象 {len(ordered_queue)}件"
-                    f"（v4.1-sref {len(v41_sref_queue)}件 → v5-sref {len(v5_sref_queue)}件 → v5-small {len(v5_queue)}件）"
+                    f"（{' → '.join(engine_summary_parts)}）"
                 ),
                 "_started_mono": time.perf_counter(),
             }
@@ -354,7 +359,24 @@ class BatchJobManager:
                     )
                     if task.get("voice_stable"):
                         req.params["voice_stable"] = True
-                    res = self._engine_manager.generate(req)
+
+                    def _on_gen_status(msg: str) -> None:
+                        with self._lock:
+                            if self._state.get("job_id") == job_id:
+                                self._state["last_message"] = (
+                                    f"[{lid}] {task['speaker_name']}: {msg}"
+                                )
+                                self._bump_locked()
+
+                    gen_fn = self._engine_manager.generate
+                    try:
+                        supports_on_status = "on_status" in inspect.signature(gen_fn).parameters
+                    except (TypeError, ValueError):
+                        supports_on_status = False
+                    if supports_on_status:
+                        res = gen_fn(req, on_status=_on_gen_status)
+                    else:
+                        res = gen_fn(req)
                     up = res.used_params or {}
                     retries = int(up.get("tail_retry_count") or 0)
                     suspect = bool(up.get("tail_cut_suspect"))
@@ -405,11 +427,45 @@ class BatchJobManager:
 
                     with self._lock:
                         self._state["completed"] += 1
+                        self._state["last_line_elapsed_sec"] = round(float(res.elapsed_sec), 3)
+                        self._state["last_line_duration_sec"] = round(float(res.duration_sec), 3)
+                        timings = self._state.setdefault("engine_timings", {})
+                        eid = str(task["engine"])
+                        t_entry = timings.get(eid) or {
+                            "count": 0,
+                            "total_elapsed_sec": 0.0,
+                            "total_audio_sec": 0.0,
+                            "avg_sec_per_line": 0.0,
+                            "rtfx": 0.0,
+                        }
+                        t_entry["count"] = int(t_entry["count"]) + 1
+                        t_entry["total_elapsed_sec"] = round(
+                            float(t_entry["total_elapsed_sec"]) + float(res.elapsed_sec), 3
+                        )
+                        t_entry["total_audio_sec"] = round(
+                            float(t_entry["total_audio_sec"]) + float(res.duration_sec), 3
+                        )
+                        t_entry["avg_sec_per_line"] = round(
+                            t_entry["total_elapsed_sec"] / max(1, int(t_entry["count"])), 3
+                        )
+                        t_entry["rtfx"] = (
+                            round(t_entry["total_audio_sec"] / t_entry["total_elapsed_sec"], 2)
+                            if t_entry["total_elapsed_sec"] > 0
+                            else 0.0
+                        )
+                        timings[eid] = t_entry
                         if retries > 0:
                             self._state["tail_retry_lines"] += 1
                             self._state["tail_retry_attempts"] += retries
                         self._state["warning_count"] = len(warnings_by_id)
                         self._state["warnings"] = list(warnings_by_id.values())
+                    dec_note = f"/{up['codec_decoder']}" if up.get("codec_decoder") else ""
+                    rtfx_val = round(res.duration_sec / res.elapsed_sec, 2) if res.elapsed_sec > 0 else 0.0
+                    print(
+                        f"[batch] {lid} ({task['engine']}{dec_note}) "
+                        f"audio={res.duration_sec:.2f}s elapsed={res.elapsed_sec:.2f}s rtfx={rtfx_val:.2f}x",
+                        flush=True,
+                    )
                     if lid in errors_by_id:
                         errors_by_id.pop(lid, None)
                         save_batch_errors(project_dir, list(errors_by_id.values()))
@@ -463,12 +519,19 @@ class BatchJobManager:
                         if self._state.get("warning_count")
                         else ""
                     )
+                    timings = self._state.get("engine_timings") or {}
+                    timing_parts = [
+                        f"{eid}: 平均{t['avg_sec_per_line']:.2f}s (RTFx {t['rtfx']:.1f}x)"
+                        for eid, t in timings.items()
+                        if t.get("count")
+                    ]
+                    timing_note = f" / {' | '.join(timing_parts)}" if timing_parts else ""
                     if cancelled:
                         self._state["last_message"] = (
-                            f"安全停止しました（完了 {self._state['completed']}件 / 失敗 {self._state['error_count']}件{retry_note}{warn_note}）。"
+                            f"安全停止しました（完了 {self._state['completed']}件 / 失敗 {self._state['error_count']}件{retry_note}{warn_note}{timing_note}）。"
                         )
                     else:
                         self._state["last_message"] = (
-                            f"バッチ生成完了（完了 {self._state['completed']}件 / 失敗 {self._state['error_count']}件{retry_note}{warn_note}）。"
+                            f"バッチ生成完了（完了 {self._state['completed']}件 / 失敗 {self._state['error_count']}件{retry_note}{warn_note}{timing_note}）。"
                         )
                     self._bump_locked()

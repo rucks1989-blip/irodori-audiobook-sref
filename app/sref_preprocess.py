@@ -580,3 +580,22 @@ def join_sentence_wavs(
     buf = io.BytesIO()
     sf.write(buf, merged, target_sr, subtype="PCM_16", format="WAV")
     return buf.getvalue()
+
+
+def apply_peak_headroom(wav_bytes: bytes, *, max_peak_db: float | None = -1.0) -> bytes:
+    """Proportionally attenuate WAV only when its peak exceeds max_peak_db."""
+    if max_peak_db is None:
+        return wav_bytes
+    info = sf.info(io.BytesIO(wav_bytes))
+    data, sr = sf.read(io.BytesIO(wav_bytes), dtype="float32", always_2d=True)
+    if data.size == 0 or sr <= 0:
+        return wav_bytes
+    peak = float(np.max(np.abs(data)))
+    limit = float(10.0 ** (float(max_peak_db) / 20.0))
+    if peak <= limit or peak <= 1e-9:
+        return wav_bytes
+    scaled = np.clip(data * (limit / peak), -1.0, 1.0)
+    subtype = info.subtype if info.subtype in {"PCM_16", "PCM_24", "PCM_32", "FLOAT"} else "PCM_16"
+    buf = io.BytesIO()
+    sf.write(buf, scaled, int(sr), subtype=subtype, format="WAV")
+    return buf.getvalue()

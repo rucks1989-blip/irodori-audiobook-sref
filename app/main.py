@@ -60,7 +60,10 @@ from .project_inherit import (
     list_inherit_source_candidates,
 )
 from .ref_store import (
+    SPEAKER_EMBED_SUFFIX,
+    VOICE_GGUF_SUFFIX,
     cleanup_old_refs,
+    create_reference_from_file,
     create_reference_from_library,
     delete_reference,
     get_reference_file_path,
@@ -127,6 +130,9 @@ class LibraryCreateBody(BaseModel):
     gender: Literal["male", "female", "other"] = "other"
     favorite: bool = False
     memo: str = ""
+    save_as_wav_ref: bool = False
+    source_character_id: str | None = None
+    source_character_name: str | None = None
 
 
 class LibraryUpdateBody(BaseModel):
@@ -285,6 +291,75 @@ def api_gpu_processes() -> dict[str, Any]:
 @app.post("/api/engines/unload")
 def api_unload_engines() -> dict[str, Any]:
     return engine_manager.unload_all()
+
+
+class LocalReferenceBody(BaseModel):
+    path: str
+
+
+@app.post("/api/references/from-local-path")
+def api_reference_from_local_path(body: LocalReferenceBody) -> dict[str, Any]:
+    cleaned = (body.path or "").strip().strip('"').strip("'")
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="ファイルパスが未指定です。")
+    target = Path(cleaned).expanduser().resolve()
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail=f"参照ファイルが見つかりません: {target}")
+    lower = target.name.lower()
+    if lower.endswith(".wav"):
+        kind = "wav"
+    elif lower.endswith(SPEAKER_EMBED_SUFFIX):
+        kind = "speaker_embed"
+    elif lower.endswith(VOICE_GGUF_SUFFIX):
+        kind = "voice_gguf"
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="対応している参照ファイル形式は .wav / .speaker.safetensors / .voice.gguf のみです。",
+        )
+    try:
+        return create_reference_from_file(
+            target,
+            filename=target.name,
+            kind=kind,  # type: ignore[arg-type]
+            source="upload",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/references/voice-cache-status")
+def api_voice_cache_status(
+    engine: EngineId = Query(...),
+    ref_id: str | None = Query(default=None),
+    ref_path: str | None = Query(default=None),
+    project_dir: str | None = Query(default=None),
+) -> dict[str, Any]:
+    if ref_id:
+        try:
+            rpath, rmeta = get_reference_file_path(ref_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if rmeta.get("kind") != "speaker_embed":
+            return {"cached": True, "needs_conversion": False, "cache_bucket": None, "cache_filename": None}
+        return engine_manager.inspect_voice_cache(engine, rpath, rmeta.get("sha256"))
+
+    if ref_path:
+        cleaned = ref_path.strip().strip('"').strip("'")
+        p = Path(cleaned).expanduser()
+        if not p.is_absolute() and project_dir:
+            p = (Path(project_dir).expanduser().resolve() / p).resolve()
+        else:
+            p = p.resolve()
+        if not p.name.lower().endswith(SPEAKER_EMBED_SUFFIX):
+            return {"cached": True, "needs_conversion": False, "cache_bucket": None, "cache_filename": None}
+        if not p.is_file():
+            raise HTTPException(status_code=404, detail=f"参照ファイルが見つかりません: {p}")
+        return engine_manager.inspect_voice_cache(engine, p)
+
+    raise HTTPException(status_code=400, detail="ref_id または ref_path を指定してください。")
 
 
 @app.post("/api/references/upload")
@@ -492,6 +567,9 @@ def api_save_library(body: LibraryCreateBody) -> dict[str, Any]:
             gender=body.gender,
             favorite=body.favorite,
             memo=body.memo,
+            save_as_wav_ref=body.save_as_wav_ref,
+            source_character_id=body.source_character_id,
+            source_character_name=body.source_character_name,
         )
         return {"item": item}
     except FileNotFoundError as exc:
@@ -571,6 +649,15 @@ def api_batch_capabilities() -> dict[str, Any]:
             "default_duration_scale": cfg.v5_sref.default_duration_scale,
             "keep_tail": cfg.v5_sref.keep_tail,
             "tail_guard_enabled": cfg.v5_sref.tail_guard_enabled,
+        },
+        "pdd_settings": {
+            "codec_decoder": cfg.v5_pdd4_gpu.codec_decoder,
+            "codec_decoder_choices": ["w384-48k", "w768-48k", "original"],
+            "strip_outer_brackets": cfg.v5_pdd4_gpu.strip_outer_brackets,
+            "auto_clean_ref_wav": cfg.v5_pdd4_gpu.auto_clean_ref_wav,
+            "auto_split_multi_sentence": cfg.v5_pdd4_gpu.auto_split_multi_sentence,
+            "default_duration_scale": cfg.v5_pdd4_gpu.default_duration_scale,
+            "tail_guard_enabled": cfg.v5_pdd4_gpu.tail_guard_enabled,
         },
     }
 
@@ -797,6 +884,7 @@ async def api_batch_preview_line(body: BatchPreviewLineBody) -> dict[str, Any]:
             "elapsed_sec": res.elapsed_sec,
             "used_params": res.used_params,
             "sref": req.sref,
+            "voice_caption": req.voice_caption,
             "style_caption": req.style_caption,
             "text": req.text,
             "ref_kind": req.ref_kind,

@@ -36,6 +36,18 @@
         <button type="button" class="engine-btn" data-engine="v5-sref">
           v5-Sref <span class="engine-sub">speech.cpp</span>
         </button>
+        <button type="button" class="engine-btn" data-engine="v5-pdd4-gpu">
+          v5-pdd4 (GPU) <span class="engine-sub">Vulkan 4step</span>
+        </button>
+        <button type="button" class="engine-btn" data-engine="v5-pdd4-cpu">
+          v5-pdd4 (CPU) <span class="engine-sub">CPU 4step</span>
+        </button>
+        <button type="button" class="engine-btn" data-engine="v5-pdd2-gpu">
+          v5-pdd2 (GPU) <span class="engine-sub">Vulkan 2step</span>
+        </button>
+        <button type="button" class="engine-btn" data-engine="v5-pdd2-cpu">
+          v5-pdd2 (CPU) <span class="engine-sub">CPU 2step</span>
+        </button>
       </div>
       <div class="status-pill" id="gpuStatusPill" title="GPU VRAM状態">VRAM: 取得中...</div>
       <div class="status-pill" id="engineStatusPill" title="モデルロード状態">Model: 未ロード</div>
@@ -218,8 +230,11 @@
             <div class="ref-dropzone-text">
               <strong>.wav</strong> / <strong>.speaker.safetensors</strong> / <strong>.voice.gguf</strong> をここにドラッグ＆ドロップ
             </div>
-            <div class="hint">※ いずれか1つを排他選択（新しいファイルを読み込むと上書きされます）</div>
-            <button type="button" class="btn btn-secondary btn-sm" id="btnPickRefFile">ファイルを選択（.wav / .speaker.safetensors / .voice.gguf）</button>
+            <div class="hint">※ いずれか1つを排他選択（新しいファイルを読み込むと上書きされます / ローカル選択は .speaker.meta.json も併用可）</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
+              <button type="button" class="btn btn-secondary btn-sm" id="btnPickRefFile">ファイルを選択（アップロード）</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btnBrowseLocalRefFile" title="Windowsのファイル選択ダイアログから直接読み込み（隣接 .speaker.meta.json 対応）">📁 ローカルファイルを選択</button>
+            </div>
           </div>
 
           <div id="refCompatWarning" class="alert alert-warn hidden">
@@ -235,6 +250,7 @@
                 <div class="ref-loaded-badges">
                   <span class="tag-badge tag-engine" id="refKindBadge">WAV</span>
                   <span class="tag-badge" id="refSourceBadge">アップロード</span>
+                  <span class="tag-badge hidden" id="refCacheStatusBadge"></span>
                 </div>
                 <div class="ref-file-name" id="refFileName">-</div>
                 <div class="hint" id="refFileMeta">-</div>
@@ -305,7 +321,7 @@
               <label class="field-label" for="paramSeed">生成シード（空欄=ランダム）</label>
               <input type="number" id="paramSeed" placeholder="ランダム" />
             </div>
-            <div>
+            <div class="steps-param">
               <label class="field-label" for="paramSteps">Steps（標準: 40）</label>
               <input type="number" id="paramSteps" value="40" min="4" max="100" />
             </div>
@@ -313,23 +329,31 @@
               <label class="field-label" for="paramDurationScale">話速倍率 (duration_scale)</label>
               <input type="number" id="paramDurationScale" value="" placeholder="自動 (Sref:1.05 / v5:1.0)" min="0.5" max="2.0" step="0.01" />
             </div>
-            <div>
+            <div class="pdd-only-param hidden">
+              <label class="field-label" for="paramCodecDecoder">デコーダー (codec_decoder)</label>
+              <select id="paramCodecDecoder">
+                <option value="w384-48k">w384-48k（爆速・既定）</option>
+                <option value="w768-48k">w768-48k（高品質・中速）</option>
+                <option value="original">original（標準デコーダ）</option>
+              </select>
+            </div>
+            <div class="cfg-param">
               <label class="field-label" for="paramCfgText">CFG Text</label>
               <input type="number" id="paramCfgText" value="3.0" min="0" max="15" step="0.5" />
             </div>
-            <div class="v5-only-param v5-caption-only-param">
+            <div class="v5-only-param v5-caption-only-param cfg-param">
               <label class="field-label" for="paramCfgVoice">CFG Voice</label>
               <input type="number" id="paramCfgVoice" value="3.0" min="0" max="15" step="0.5" />
             </div>
-            <div class="ref-or-sref-param hidden">
+            <div class="ref-or-sref-param cfg-param hidden">
               <label class="field-label" for="paramCfgSpeaker">CFG Speaker</label>
               <input type="number" id="paramCfgSpeaker" value="5.0" min="0" max="15" step="0.5" />
             </div>
-            <div>
+            <div class="cfg-param">
               <label class="field-label" for="paramCfgStyle">CFG Style / Instructions</label>
               <input type="number" id="paramCfgStyle" value="5.0" min="0" max="15" step="0.5" />
             </div>
-            <div class="v5-tag-param">
+            <div class="v5-tag-param cfg-param">
               <label class="field-label" for="paramCfgTag">CFG Tag</label>
               <input type="number" id="paramCfgTag" value="2.0" min="0" max="15" step="0.5" />
             </div>
@@ -510,6 +534,11 @@
             <select id="batchBulkEngineTarget" class="bulk-select" title="変更先のエンジン">
               <option value="v5-sref">v5-Sref</option>
               <option value="v4.1-sref">v4.1-Sref</option>
+              <option value="v5-pdd4-gpu">v5-pdd4 (GPU)</option>
+              <option value="v5-pdd4-cpu">v5-pdd4 (CPU)</option>
+              <option value="v5-pdd2-gpu">v5-pdd2 (GPU)</option>
+              <option value="v5-pdd2-cpu">v5-pdd2 (CPU)</option>
+              <option value="v5-small">v5-Small</option>
             </select>
             <button type="button" class="btn btn-secondary btn-xs" id="btnBatchApplyBulkEngine">エンジン一括変更</button>
           </div>
@@ -582,7 +611,7 @@
         <div class="card-header">
           <div>
             <h3>3. バッチ生成コントロール</h3>
-            <p class="hint"><code>v4.1-Sref</code> → <code>v5-Sref</code> → <code>v5-Small</code> グループの順に推論し、モデル切替を最小化します。</p>
+            <p class="hint">同一エンジンごとにまとめて推論（<code>v4.1-Sref</code> → <code>v5-Sref</code> → <code>v5-pdd4/2</code> → <code>v5-Small</code>）し、モデル切替を最小化します。</p>
           </div>
           <span class="badge" id="batchJobStatusBadge">待機中</span>
         </div>
@@ -633,6 +662,19 @@
             <input type="checkbox" id="batchOverwriteExisting" />
             <span>選択範囲・選択キャラを上書き再生成する</span>
           </label>
+          <details class="advanced-box">
+            <summary>詳細設定（v5-pdd4 / v5-pdd2 デコーダー切替）</summary>
+            <div class="advanced-grid">
+              <div>
+                <label class="field-label" for="batchPddCodecDecoder">codec_decoder（試聴・本編共通）</label>
+                <select id="batchPddCodecDecoder">
+                  <option value="w384-48k">w384-48k（爆速・既定）</option>
+                  <option value="w768-48k">w768-48k（高品質・中速）</option>
+                  <option value="original">original（標準デコーダ）</option>
+                </select>
+              </div>
+            </div>
+          </details>
         </div>
 
         <div class="batch-job-actions">
@@ -885,6 +927,34 @@
         </div>
       </div>
 
+      <div class="settings-section">
+        <h4>v5-pdd4 / v5-pdd2（speech.cpp v0.19.0）設定</h4>
+        <div class="stack-form">
+          <div class="inline-grid">
+            <div>
+              <label class="field-label" for="cfgPddCodecDecoder">既定デコーダー (codec_decoder)</label>
+              <select id="cfgPddCodecDecoder">
+                <option value="w384-48k">w384-48k（爆速・既定）</option>
+                <option value="w768-48k">w768-48k（高品質・中速）</option>
+                <option value="original">original（標準デコーダ）</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="cfgPddDefaultDurScale">既定 duration_scale（1.00〜1.15）</label>
+              <input type="number" id="cfgPddDefaultDurScale" min="1.00" max="1.15" step="0.01" value="1.05" />
+            </div>
+          </div>
+          <label class="checkbox-label">
+            <input type="checkbox" id="cfgPddAutoSplitMulti" checked />
+            <span>スコープタグなしの2文以上を自動文分割する（語尾切れ対策・既定ON）</span>
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="cfgPddTailGuard" checked />
+            <span>末尾断絶検知で自動リトライ（最大2回・ベスト採用）</span>
+          </label>
+        </div>
+      </div>
+
       <div class="modal-actions">
         <span id="settingsFeedback" class="hint"></span>
         <button type="button" class="btn btn-primary" id="btnSaveSettings">設定を保存</button>
@@ -969,7 +1039,12 @@
           <input type="checkbox" id="batchKeepFavorite" />
           <span>★ お気に入りとして保存</span>
         </label>
+        <label class="checkbox-label hidden" id="batchKeepAssignWrap">
+          <input type="checkbox" id="batchKeepAssignToChar" />
+          <span>登録後、このキャラの声ソースをこのライブラリ項目に切り替える</span>
+        </label>
         <div id="batchKeepFeedback" class="hint"></div>
+
         <div class="modal-actions">
           <button type="submit" class="btn btn-primary" id="btnBatchKeepSave">📌 ライブラリへキープ</button>
           <button type="button" class="btn btn-ghost" id="btnBatchKeepCancel">キャンセル</button>

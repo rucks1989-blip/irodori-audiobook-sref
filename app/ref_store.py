@@ -16,6 +16,7 @@ from safetensors.torch import load_file as load_safetensors_file
 
 from .config import LIBRARY_REFS_DIR, TEMP_REFS_DIR
 from .engines.base import RefKind
+from .engines.registry import try_get_engine_spec
 from .library_store import get_library_audio_path, get_library_item
 from .sref_preprocess import inspect_ref_wav_silences
 
@@ -70,10 +71,9 @@ def normalize_model_generation(raw: str | None) -> str | None:
 
 
 def expected_generation_for_engine(engine: str | None) -> str | None:
-    if engine in ("v5-small", "v5-sref"):
-        return "v5"
-    if engine == "v4.1-sref":
-        return "v4.1"
+    spec = try_get_engine_spec(engine)
+    if spec is not None:
+        return spec.generation
     return None
 
 
@@ -129,11 +129,8 @@ def build_generation_mismatch_warning(
     if not detected or detected == expected:
         return None
 
-    eng_label = (
-        "v5-Sref"
-        if engine == "v5-sref"
-        else ("v4.1-Sref" if engine == "v4.1-sref" else "v5-Small")
-    )
+    spec = try_get_engine_spec(engine)
+    eng_label = spec.label if spec is not None else (engine or "unknown")
     detail = f"（{source_note}）" if source_note else ""
     if ref_kind == "voice_gguf":
         return (
@@ -497,7 +494,7 @@ def restore_reference_from_library_item(item_id: str) -> dict[str, Any]:
     ref_source = item.get("ref_source")
     ref_library_id = item.get("ref_library_id")
 
-    if ref_source == "library" and ref_library_id:
+    if ref_kind == "wav" and ref_source == "library" and ref_library_id:
         try:
             wav_path, display_name = get_library_audio_path(ref_library_id)
             return create_reference_from_file(
@@ -510,7 +507,7 @@ def restore_reference_from_library_item(item_id: str) -> dict[str, Any]:
         except FileNotFoundError:
             pass
 
-    # Fallback or external upload stored in library/_refs/
+    # Look up persisted original reference in library/_refs/ (prioritized for speaker_embed / voice_gguf)
     saved_path: Path | None = None
     ref_saved_file = item.get("ref_saved_file")
     if ref_saved_file:
@@ -531,11 +528,11 @@ def restore_reference_from_library_item(item_id: str) -> dict[str, Any]:
             saved_path,
             filename=ref_filename or saved_path.name,
             kind=ref_kind,
-            source="upload" if ref_source != "library" else "library",
-            library_item_id=ref_library_id,
+            source="library" if ref_source == "library" else "upload",
+            library_item_id=item_id if ref_kind in ("speaker_embed", "voice_gguf") else ref_library_id,
         )
 
-    if ref_source == "library":
+    if ref_kind == "wav" and ref_source == "library":
         raise FileNotFoundError("参照元のライブラリWAVが見つかりません（削除された可能性があります）。")
     raise FileNotFoundError("保存された参照元ファイルが library/_refs/ に見つかりません。")
 

@@ -3,7 +3,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-EngineId = Literal["v5-small", "v4.1-sref", "v5-sref"]
+EngineId = Literal[
+    "v5-small",
+    "v4.1-sref",
+    "v5-sref",
+    "v5-pdd4-gpu",
+    "v5-pdd4-cpu",
+    "v5-pdd2-gpu",
+    "v5-pdd2-cpu",
+]
 GenderId = Literal["male", "female", "other"]
 RefKind = Literal["wav", "speaker_embed", "voice_gguf"]
 

@@ -13,6 +13,7 @@ MODELS_DIR = ROOT_DIR / "models"
 HF_CACHE_DIR = MODELS_DIR / "hf_cache"
 GGUF_DIR = MODELS_DIR / "gguf"
 BIN_DIR = ROOT_DIR / "bin"
+SPEECH_V019_BIN = BIN_DIR / "speech-v0.19.0" / "speech.exe"
 TEMP_DIR = ROOT_DIR / "temp"
 TEMP_REFS_DIR = TEMP_DIR / "_refs"
 TEMP_VOICE_CACHE_DIR = TEMP_DIR / "_voice_cache"
@@ -40,6 +41,7 @@ class V5Config(BaseModel):
 
 SrefSplitMode = Literal["off", "sentence", "long_110"]
 _VALID_SPLIT_MODES = ("off", "sentence", "long_110")
+CodecDecoderId = Literal["w384-48k", "w768-48k", "original"]
 
 
 class SrefConfig(BaseModel):
@@ -110,6 +112,77 @@ class V5SrefConfig(BaseModel):
     tail_guard_rel_db: float = 14.0
 
 
+class V5PddConfig(BaseModel):
+    speech_bin: str = str(SPEECH_V019_BIN)
+    gguf_path: str = str(GGUF_DIR / "Irodori-TTS-1.3B-PDD-4step-v5-Q8_0.gguf")
+    hf_repo: str = "sakasegawa/Irodori-TTS-v5-Small-PDD-4step-GGUF"
+    hf_filename: str = "Irodori-TTS-1.3B-PDD-4step-v5-Q8_0.gguf"
+    server_host: str = "127.0.0.1"
+    server_port: int = 18082
+    device: str = "gpu"
+    codec_decoder: CodecDecoderId = "w384-48k"
+    no_warmup: bool = False
+    strip_outer_brackets: bool = True
+    auto_clean_ref_wav: bool = True
+    ref_silence_threshold_db: float = -38.0
+    ref_max_internal_silence_sec: float = 0.50
+    ref_target_internal_silence_sec: float = 0.22
+    client_sentence_split: bool = False
+    auto_split_multi_sentence: bool = True
+    sentence_pause_sec: float = 0.30
+    strip_trailing_period: bool = False
+    default_duration_scale: float = 1.05
+    keep_tail: bool = False
+    tail_guard_enabled: bool = True
+    tail_guard_max_retries: int = 2
+    tail_guard_last50_db: float = -28.0
+    tail_guard_rel_db: float = 14.0
+
+
+def _default_v5_pdd4_gpu() -> V5PddConfig:
+    return V5PddConfig(
+        gguf_path=str(GGUF_DIR / "Irodori-TTS-1.3B-PDD-4step-v5-Q8_0.gguf"),
+        hf_repo="sakasegawa/Irodori-TTS-v5-Small-PDD-4step-GGUF",
+        hf_filename="Irodori-TTS-1.3B-PDD-4step-v5-Q8_0.gguf",
+        server_port=18082,
+        device="gpu",
+        no_warmup=False,
+    )
+
+
+def _default_v5_pdd4_cpu() -> V5PddConfig:
+    return V5PddConfig(
+        gguf_path=str(GGUF_DIR / "Irodori-TTS-1.3B-PDD-4step-v5-Q8_0.gguf"),
+        hf_repo="sakasegawa/Irodori-TTS-v5-Small-PDD-4step-GGUF",
+        hf_filename="Irodori-TTS-1.3B-PDD-4step-v5-Q8_0.gguf",
+        server_port=18083,
+        device="cpu",
+        no_warmup=True,
+    )
+
+
+def _default_v5_pdd2_gpu() -> V5PddConfig:
+    return V5PddConfig(
+        gguf_path=str(GGUF_DIR / "Irodori-TTS-1.3B-PDD-2step-v5-Q8_0.gguf"),
+        hf_repo="sakasegawa/Irodori-TTS-v5-Small-PDD-2step-GGUF",
+        hf_filename="Irodori-TTS-1.3B-PDD-2step-v5-Q8_0.gguf",
+        server_port=18084,
+        device="gpu",
+        no_warmup=False,
+    )
+
+
+def _default_v5_pdd2_cpu() -> V5PddConfig:
+    return V5PddConfig(
+        gguf_path=str(GGUF_DIR / "Irodori-TTS-1.3B-PDD-2step-v5-Q8_0.gguf"),
+        hf_repo="sakasegawa/Irodori-TTS-v5-Small-PDD-2step-GGUF",
+        hf_filename="Irodori-TTS-1.3B-PDD-2step-v5-Q8_0.gguf",
+        server_port=18085,
+        device="cpu",
+        no_warmup=True,
+    )
+
+
 class AppConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 8765
@@ -123,6 +196,10 @@ class AppConfig(BaseModel):
     v5: V5Config = Field(default_factory=V5Config)
     sref: SrefConfig = Field(default_factory=SrefConfig)
     v5_sref: V5SrefConfig = Field(default_factory=V5SrefConfig)
+    v5_pdd4_gpu: V5PddConfig = Field(default_factory=_default_v5_pdd4_gpu)
+    v5_pdd4_cpu: V5PddConfig = Field(default_factory=_default_v5_pdd4_cpu)
+    v5_pdd2_gpu: V5PddConfig = Field(default_factory=_default_v5_pdd2_gpu)
+    v5_pdd2_cpu: V5PddConfig = Field(default_factory=_default_v5_pdd2_cpu)
 
 
 def ensure_runtime_dirs() -> None:
@@ -154,7 +231,11 @@ def save_config(cfg: AppConfig) -> AppConfig:
 def update_config(patch: dict[str, Any]) -> AppConfig:
     current = load_config().model_dump(mode="json")
     for key, val in patch.items():
-        if key in ("v5", "sref", "v5_sref") and isinstance(val, dict) and isinstance(current.get(key), dict):
+        if (
+            key in ("v5", "sref", "v5_sref", "v5_pdd4_gpu", "v5_pdd4_cpu", "v5_pdd2_gpu", "v5_pdd2_cpu")
+            and isinstance(val, dict)
+            and isinstance(current.get(key), dict)
+        ):
             merged = dict(current[key])
             merged.update(val)
             if key == "sref":

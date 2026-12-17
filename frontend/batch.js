@@ -99,8 +99,61 @@
     return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   }
 
+  const PDD_ENGINES = new Set([
+    "v5-pdd4-gpu",
+    "v5-pdd4-cpu",
+    "v5-pdd2-gpu",
+    "v5-pdd2-cpu",
+  ]);
+  const CPU_ENGINES = new Set(["v5-pdd4-cpu", "v5-pdd2-cpu"]);
+  const ALL_ENGINES = new Set([
+    "v4.1-sref",
+    "v5-sref",
+    "v5-pdd4-gpu",
+    "v5-pdd4-cpu",
+    "v5-pdd2-gpu",
+    "v5-pdd2-cpu",
+    "v5-small",
+  ]);
+
   function isSrefEngine(engine) {
     return engine === "v4.1-sref" || engine === "v5-sref";
+  }
+
+  function isPddEngine(engine) {
+    return PDD_ENGINES.has(engine);
+  }
+
+  function isCpuEngine(engine) {
+    return CPU_ENGINES.has(engine);
+  }
+
+  function supportsVoiceCaption(engine) {
+    return engine === "v5-small" || isPddEngine(engine);
+  }
+
+  function isSpeechCppEngine(engine) {
+    return isSrefEngine(engine) || isPddEngine(engine);
+  }
+
+  function engineLabel(engine) {
+    if (engine === "v5-pdd4-gpu") return "v5-pdd4 (GPU)";
+    if (engine === "v5-pdd4-cpu") return "v5-pdd4 (CPU)";
+    if (engine === "v5-pdd2-gpu") return "v5-pdd2 (GPU)";
+    if (engine === "v5-pdd2-cpu") return "v5-pdd2 (CPU)";
+    if (engine === "v5-sref") return "v5-Sref";
+    if (engine === "v4.1-sref") return "v4.1-Sref";
+    if (engine === "v5-small") return "v5-Small";
+    return String(engine || "-");
+  }
+
+  function voiceGgufCompatible(sourceEngine, targetEngine) {
+    if (!sourceEngine || !targetEngine) return false;
+    if (sourceEngine === targetEngine) return true;
+    if (sourceEngine.startsWith("v5-pdd") && targetEngine.startsWith("v5-pdd")) {
+      return sourceEngine.replace(/-(?:gpu|cpu)$/, "") === targetEngine.replace(/-(?:gpu|cpu)$/, "");
+    }
+    return false;
   }
 
   function normalizeSrefInput(raw) {
@@ -246,7 +299,7 @@
       return true;
     }
     if (cast.voice_mode === "voice_caption") {
-      return cast.engine === "v5-small" && Boolean((cast.voice_caption || "").trim());
+      return supportsVoiceCaption(cast.engine) && Boolean((cast.voice_caption || "").trim());
     }
     return false;
   }
@@ -279,7 +332,7 @@
     return srefSettings?.client_sentence_split ? "sentence" : "off";
   }
 
-  function syncSrefPreprocessUi(srefSettings, v5SrefSettings) {
+  function syncSrefPreprocessUi(srefSettings, v5SrefSettings, pddSettings) {
     if (srefSettings) {
       $("batchSrefStripBrackets").checked = srefSettings.strip_outer_brackets !== false;
       $("batchSrefAutoCleanRef").checked = srefSettings.auto_clean_ref_wav !== false;
@@ -292,11 +345,32 @@
     if (v5SrefSettings) {
       $("batchV5AutoSplitMulti").checked = v5SrefSettings.auto_split_multi_sentence !== false;
     }
+    if (pddSettings && $("batchPddCodecDecoder")) {
+      $("batchPddCodecDecoder").value = pddSettings.codec_decoder || "w384-48k";
+    }
   }
 
   window.KoeSeedBatchSyncConfig = (cfg) => {
-    if (cfg) syncSrefPreprocessUi(cfg.sref, cfg.v5_sref);
+    if (cfg) syncSrefPreprocessUi(cfg.sref, cfg.v5_sref, cfg.v5_pdd4_gpu);
   };
+
+  async function saveBatchPddDecoderSetting() {
+    const dec = $("batchPddCodecDecoder")?.value || "w384-48k";
+    try {
+      await shared().apiJson("/api/config", {
+        method: "PATCH",
+        body: JSON.stringify({
+          v5_pdd4_gpu: { codec_decoder: dec },
+          v5_pdd4_cpu: { codec_decoder: dec },
+          v5_pdd2_gpu: { codec_decoder: dec },
+          v5_pdd2_cpu: { codec_decoder: dec },
+        }),
+      });
+      showBatchInfo(`PDD デコーダー設定を ${dec} に変更しました（次回試聴・生成から即時反映されます）。`);
+    } catch (err) {
+      showBatchError(`デコーダー設定の保存エラー: ${err.message}`);
+    }
+  }
 
   async function saveBatchSrefSettings() {
     const pauseVal = parseFloat($("batchSrefSentencePause").value || "0.30");
@@ -340,7 +414,7 @@
       const cap = await shared().apiJson("/api/batch/capabilities");
       batchState.ffmpegAvailable = Boolean(cap.ffmpeg_available);
       batchState.recentProjects = cap.recent_projects || [];
-      syncSrefPreprocessUi(cap.sref_settings, cap.v5_sref_settings);
+      syncSrefPreprocessUi(cap.sref_settings, cap.v5_sref_settings, cap.pdd_settings);
       renderRecentProjects();
       syncFfmpegUi();
     } catch {
@@ -607,6 +681,9 @@
       memoRaw && memoRaw !== String(item.name || "").trim()
         ? ` (${memoRaw.length > 24 ? `${memoRaw.slice(0, 24)}…` : memoRaw})`
         : "";
+    if (item.saved_as_wav_ref) {
+      return `[WAV版/${g}/${engineLabel(item.engine)}] ${item.name}${memoSuffix} (${item.duration_sec}s)`;
+    }
     if (isSrefEngine(item.engine) && item.sref && !item.ref_kind) {
       return `[Sref/${g}/${item.engine}] ${item.name}${memoSuffix} — ${item.sref}`;
     }
@@ -620,7 +697,7 @@
   }
 
   function expectedGenForEngine(engine) {
-    if (engine === "v5-small" || engine === "v5-sref") return "v5";
+    if (engine === "v5-small" || engine === "v5-sref" || isPddEngine(engine)) return "v5";
     if (engine === "v4.1-sref") return "v4.1";
     return null;
   }
@@ -630,9 +707,10 @@
     const item = libItems.find((x) => x.id === cast.library_item_id);
     if (!item) return `ライブラリID不明: ${cast.library_item_id}`;
     const useMode = cast.library_use_mode || "auto";
-    if (useMode === "auto" && item.ref_kind === "speaker_embed" && item.ref_saved_file) {
+    if (useMode !== "wav" && item.ref_kind === "speaker_embed" && item.ref_saved_file) {
       if (expectedGenForEngine(item.engine) === expectedGenForEngine(cast.engine)) {
-        return `適用Embed: ${item.ref_filename || item.ref_saved_file}`;
+        const suffix = cast.engine === "v5-small" ? "（PyTorch直接）" : `（${engineLabel(cast.engine)} 用へ自動変換対応）`;
+        return `適用Embed: ${item.ref_filename || item.ref_saved_file}${suffix}`;
       }
       return `適用WAV参照（別世代EmbedのためWAV使用）: ${item.wav_file}`;
     }
@@ -640,8 +718,8 @@
       useMode === "auto" &&
       item.ref_kind === "voice_gguf" &&
       item.ref_saved_file &&
-      isSrefEngine(cast.engine) &&
-      item.engine === cast.engine
+      isSpeechCppEngine(cast.engine) &&
+      voiceGgufCompatible(item.engine, cast.engine)
     ) {
       return `適用Voice GGUF: ${item.ref_filename || item.ref_saved_file}`;
     }
@@ -658,7 +736,7 @@
       }
       return `適用WAV参照: ${item.wav_file}`;
     }
-    if (cast.library_use_mode === "voice_caption" && item.voice_caption) {
+    if (cast.library_use_mode === "voice_caption" && supportsVoiceCaption(cast.engine) && item.voice_caption) {
       return `適用Caption: ${item.voice_caption}`;
     }
     return `適用WAV参照: ${item.wav_file}`;
@@ -701,15 +779,23 @@
           ? `<span class="tag-badge tag-narration">地の文 ${ch.narration_line_count}行</span>`
           : "";
       const assignedBadge = assigned
-        ? `<span class="tag-badge tag-assigned">割当済 (${esc(cast.engine)})</span>`
+        ? `<span class="tag-badge tag-assigned">割当済 (${esc(engineLabel(cast.engine))})</span>`
         : `<span class="tag-badge tag-unassigned">未割当</span>`;
 
       const isV5 = cast.engine === "v5-small";
+      const isPdd = isPddEngine(cast.engine);
       const allowedModes = isV5
         ? [
             ["unassigned", "未割当"],
             ["library", "声ライブラリから選択"],
             ["file", "ファイルパス (.wav / .safetensors)"],
+            ["voice_caption", "Voice Caption 指定"],
+          ]
+        : isPdd
+        ? [
+            ["unassigned", "未割当"],
+            ["library", "声ライブラリから選択"],
+            ["file", "ファイルパス (.wav / .safetensors / .voice.gguf)"],
             ["voice_caption", "Voice Caption 指定"],
           ]
         : [
@@ -748,8 +834,15 @@
           ),
         ].join("");
         const selectedItem = libItems.find((x) => x.id === cast.library_item_id);
-        const showSrefToggle = !isV5 && selectedItem && selectedItem.sref;
+        const showSrefToggle = isSref && selectedItem && selectedItem.sref;
+        const showEmbedToggle =
+          Boolean(selectedItem) &&
+          selectedItem.ref_kind === "speaker_embed" &&
+          !selectedItem.saved_as_wav_ref &&
+          Boolean(selectedItem.ref_saved_file) &&
+          expectedGenForEngine(selectedItem.engine) === expectedGenForEngine(cast.engine);
         const resolvedNote = describeLibraryResolution(cast, libItems);
+        const embedToggleMode = (cast.library_use_mode || "auto") === "wav" ? "wav" : "auto";
         voiceInputHtml = `
           <div class="batch-lib-wrap">
             <select class="char-lib-select">${libOptions}</select>
@@ -759,6 +852,11 @@
                     <option value="auto" ${(cast.library_use_mode || "auto") === "auto" ? "selected" : ""}>自動（Sref文字列を引き継ぐ）</option>
                     <option value="sref" ${cast.library_use_mode === "sref" ? "selected" : ""}>Sref値を使用</option>
                     <option value="wav" ${cast.library_use_mode === "wav" ? "selected" : ""}>WAVファイル参照として使用</option>
+                  </select>`
+                : showEmbedToggle
+                ? `<select class="char-lib-usemode">
+                    <option value="auto" ${embedToggleMode === "auto" ? "selected" : ""}>自動（Embed 原本を使用）</option>
+                    <option value="wav" ${embedToggleMode === "wav" ? "selected" : ""}>WAVファイル参照として使用</option>
                   </select>`
                 : ""
             }
@@ -780,19 +878,37 @@
       } else if (cast.voice_mode === "file") {
         const ph = isV5
           ? "例: C:\\voices\\char.wav または .speaker.safetensors"
-          : cast.engine === "v5-sref"
+          : cast.engine === "v5-sref" || isPdd
           ? "例: C:\\voices\\char.wav / .speaker.safetensors / .voice.gguf"
           : "例: C:\\voices\\char.wav（30秒以内） / .speaker.safetensors / .voice.gguf";
+        const rawFilePath = (cast.ref_path || "").trim();
+        const lowerFilePath = rawFilePath.toLowerCase();
+        const fileHint = lowerFilePath.endsWith(".speaker.safetensors")
+          ? `<div class="batch-field-resolved">${
+              isV5
+                ? "Speaker Embed（v5-Small PyTorch 直接読込）"
+                : `Speaker Embed（${esc(engineLabel(cast.engine))} 用 .voice.gguf へ自動変換・キャッシュ対応）`
+            }</div>`
+          : lowerFilePath.endsWith(".voice.gguf")
+          ? `<div class="batch-field-resolved">${
+              isV5
+                ? "⚠ v5-Small は .voice.gguf 非対応です"
+                : `Voice GGUF（${esc(engineLabel(cast.engine))} で使用）`
+            }</div>`
+          : "";
         voiceInputHtml = `
           <div class="input-with-btn">
             <input type="text" class="char-file-input" value="${esc(cast.ref_path || "")}" placeholder="${ph}" />
             <button type="button" class="btn btn-secondary btn-xs char-browse-file" title="参照ファイルを選択">📁 参照</button>
           </div>
+          ${fileHint}
         `;
       } else if (cast.voice_mode === "voice_caption") {
         voiceInputHtml = `
           <input type="text" class="char-vc-input" value="${esc(cast.voice_caption || "")}" placeholder="例: 澄んだ声を持つ若い女性の声。" />
         `;
+      } else if (isPdd) {
+        voiceInputHtml = `<div class="hint pdd-unassigned-guide">⚠ ${esc(engineLabel(cast.engine))} は「声ライブラリ」「ファイルパス (.wav / .speaker.safetensors)」または「Voice Caption」を指定してください（sref を使う場合は先に v5-Sref で試聴 → 「💾 ライブラリに登録（WAV）」）。</div>`;
       } else {
         voiceInputHtml = `<div class="hint">声の指定方法を選択するか、右上のランダムSref一括割当を利用できます。</div>`;
       }
@@ -814,6 +930,7 @@
 
       const aud = batchState.auditionResults[cid];
       const keepEnabled = canKeepSref(cast, aud);
+      const saveWavEnabled = Boolean(aud && aud.generation_id);
       const gMeta = batchState.gachaMeta[cid];
       const normCastSref = normalizeSrefInput(cast.sref);
       const gModePrefix = gMeta?.mode === "contrast" ? "⚡ 個性派 · " : "";
@@ -821,9 +938,11 @@
         gMeta && gMeta.sref && normCastSref === normalizeSrefInput(gMeta.sref)
           ? `${gModePrefix}Band ${gMeta.band}${gMeta.min_distance != null ? ` / 距離 ${gMeta.min_distance}` : ""}`
           : "";
+      const audRtfx = aud && aud.elapsed_sec > 0 ? ` · RTFx ${(aud.duration_sec / aud.elapsed_sec).toFixed(1)}x` : "";
+      const audDec = aud?.used_params?.codec_decoder ? ` / ${aud.used_params.codec_decoder}` : "";
       const audAudioHtml = aud
         ? `<audio controls src="${aud.audio_url}?t=${Date.now()}" class="audio-player batch-audition-player"></audio>
-           <span class="hint">${aud.duration_sec}s / 推論 ${aud.elapsed_sec}s (${esc(aud.engine)})${gMetaText ? ` · ${esc(gMetaText)}` : ""}</span>`
+           <span class="hint">${aud.duration_sec}s / 推論 ${aud.elapsed_sec}s${audRtfx} (${esc(engineLabel(aud.engine))}${esc(audDec)})${gMetaText ? ` · ${esc(gMetaText)}` : ""}</span>`
         : gMetaText
         ? `<span class="hint char-aud-meta">${esc(gMetaText)}</span>`
         : `<span class="hint char-aud-meta"></span>`;
@@ -859,6 +978,10 @@
             <select class="char-engine-select">
               <option value="v4.1-sref" ${cast.engine === "v4.1-sref" ? "selected" : ""}>v4.1-Sref</option>
               <option value="v5-sref" ${cast.engine === "v5-sref" ? "selected" : ""}>v5-Sref</option>
+              <option value="v5-pdd4-gpu" ${cast.engine === "v5-pdd4-gpu" ? "selected" : ""}>v5-pdd4 (GPU)</option>
+              <option value="v5-pdd4-cpu" ${cast.engine === "v5-pdd4-cpu" ? "selected" : ""}>v5-pdd4 (CPU)</option>
+              <option value="v5-pdd2-gpu" ${cast.engine === "v5-pdd2-gpu" ? "selected" : ""}>v5-pdd2 (GPU)</option>
+              <option value="v5-pdd2-cpu" ${cast.engine === "v5-pdd2-cpu" ? "selected" : ""}>v5-pdd2 (CPU)</option>
               <option value="v5-small" ${cast.engine === "v5-small" ? "selected" : ""}>v5-Small</option>
             </select>
           </div>
@@ -887,6 +1010,7 @@
           <button type="button" class="btn btn-ghost btn-xs char-btn-undo" ${undoCount === 0 || isBusy ? "disabled" : ""} title="再推論なしで直前の声へ戻す（残り ${undoCount} 件）">↩ 戻る</button>
           <button type="button" class="btn btn-secondary btn-xs char-btn-audition" ${isBusy ? "disabled" : ""}>${isBusy ? "生成中..." : "▶ 1行テスト試聴"}</button>
           <button type="button" class="btn btn-secondary btn-xs char-btn-keep" ${keepEnabled ? "" : "disabled"} title="${keepEnabled ? "現在のSrefをメモ付きで声ライブラリへ保存" : "Sref シードを指定するか、Sref で1行試聴するとキープできます"}">📌 キープ</button>
+          <button type="button" class="btn btn-secondary btn-xs char-btn-save-wav" ${saveWavEnabled && !isBusy ? "" : "disabled"} title="${saveWavEnabled ? "直前の試聴WAVを全エンジン共通の参照WAVとして声ライブラリに登録" : "先に1行テスト試聴またはガチャでWAVを生成してください"}">💾 ライブラリに登録（WAV）</button>
           <div class="char-aud-player-wrap" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             ${audAudioHtml}
           </div>
@@ -914,9 +1038,9 @@
 
       card.querySelector(".char-engine-select").addEventListener("change", (e) => {
         cast.engine = e.target.value;
-        if (cast.engine === "v5-small" && cast.voice_mode === "sref") {
+        if (!isSrefEngine(cast.engine) && cast.voice_mode === "sref") {
           cast.voice_mode = "unassigned";
-        } else if (isSrefEngine(cast.engine) && cast.voice_mode === "voice_caption") {
+        } else if (!supportsVoiceCaption(cast.engine) && cast.voice_mode === "voice_caption") {
           cast.voice_mode = "unassigned";
         }
         scheduleSaveCast();
@@ -941,7 +1065,9 @@
             if (item.style_caption) {
               cast.style_caption = item.style_caption;
             }
-            if (isSrefEngine(cast.engine) && item.engine === cast.engine && item.sref && !item.ref_kind) {
+            if (item.ref_kind === "speaker_embed" && !item.saved_as_wav_ref) {
+              cast.library_use_mode = "auto";
+            } else if (isSrefEngine(cast.engine) && item.engine === cast.engine && item.sref && !item.ref_kind) {
               cast.library_use_mode = "auto";
               cast.sref = item.sref;
             }
@@ -1074,6 +1200,10 @@
         openKeepModal(ch, cast, card);
       });
 
+      card.querySelector(".char-btn-save-wav").addEventListener("click", () => {
+        openSaveWavModal(ch, cast, card);
+      });
+
       list.appendChild(card);
     });
     list.scrollTop = prevScrollTop;
@@ -1082,12 +1212,23 @@
   function updateCardKeepButtonState(cid, card) {
     if (!card) return;
     const keepBtn = card.querySelector(".char-btn-keep");
-    if (!keepBtn) return;
-    const ok = canKeepSref(batchState.castMap[cid], batchState.auditionResults[cid]);
-    keepBtn.disabled = !ok;
-    keepBtn.title = ok
-      ? "現在のSrefをメモ付きで声ライブラリへ保存"
-      : "Sref シードを指定するか、Sref で1行試聴するとキープできます";
+    if (keepBtn) {
+      const ok = canKeepSref(batchState.castMap[cid], batchState.auditionResults[cid]);
+      keepBtn.disabled = !ok;
+      keepBtn.title = ok
+        ? "現在のSrefをメモ付きで声ライブラリへ保存"
+        : "Sref シードを指定するか、Sref で1行試聴するとキープできます";
+    }
+    const saveWavBtn = card.querySelector(".char-btn-save-wav");
+    if (saveWavBtn) {
+      const aud = batchState.auditionResults[cid];
+      const hasWav = Boolean(aud && aud.generation_id);
+      const isBusy = Boolean(batchState.auditionBusy[cid]);
+      saveWavBtn.disabled = !hasWav || isBusy;
+      saveWavBtn.title = hasWav
+        ? "直前の試聴WAVを全エンジン共通の参照WAVとして声ライブラリに登録"
+        : "先に1行テスト試聴またはガチャでWAVを生成してください";
+    }
   }
 
   function refreshBatchLibraryDropdowns() {
@@ -1134,7 +1275,11 @@
       return;
     }
 
-    batchState.keepContext = { ch, cast, card, src };
+    batchState.keepContext = { mode: "sref", ch, cast, card, src };
+    $("batchKeepModalTitle").textContent = "📌 この声をライブラリへキープ";
+    $("btnBatchKeepSave").textContent = "📌 ライブラリへキープ";
+    if ($("batchKeepAssignWrap")) $("batchKeepAssignWrap").classList.add("hidden");
+    if ($("batchKeepAssignToChar")) $("batchKeepAssignToChar").checked = false;
     $("batchKeepTargetBadge").textContent = `${src.engine} | ${src.sref}`;
     $("batchKeepFeedback").textContent = "";
     $("batchKeepName").value = "";
@@ -1162,6 +1307,56 @@
 
     $("batchKeepModal").classList.remove("hidden");
     setTimeout(() => $("batchKeepName").focus(), 20);
+  }
+
+  function openSaveWavModal(ch, cast, card) {
+    const aud = batchState.auditionResults[ch.character_id];
+    if (!aud || !aud.generation_id) {
+      showBatchError("登録できる生成済み試聴WAVがありません。先に1行テスト試聴を実行してください。");
+      return;
+    }
+
+    batchState.keepContext = { mode: "wav_ref", ch, cast, card, aud };
+    $("batchKeepModalTitle").textContent = "💾 生成WAVを声ライブラリへ登録";
+    $("btnBatchKeepSave").textContent = "💾 ライブラリに登録（WAV）";
+    if ($("batchKeepAssignWrap")) $("batchKeepAssignWrap").classList.remove("hidden");
+    if ($("batchKeepAssignToChar")) $("batchKeepAssignToChar").checked = false;
+
+    const badgeParts = [engineLabel(aud.engine)];
+    if (aud.sref) badgeParts.push(aud.sref);
+    if (aud.used_params?.codec_decoder) badgeParts.push(aud.used_params.codec_decoder);
+    $("batchKeepTargetBadge").textContent = badgeParts.join(" | ");
+
+    $("batchKeepHint").textContent =
+      "直前の試聴WAVを全エンジン共通の参照音声として声ライブラリへ保存します（v5-pdd4 / v5-pdd2 を含む全エンジンで使い回しできます）。";
+
+    const charLabel = ch.display_name || ch.character_id;
+    $("batchKeepName").value = aud.sref
+      ? `${charLabel}（sref WAV版）`
+      : `${charLabel}（${engineLabel(aud.engine)} WAV版）`;
+
+    const memoParts = [`元: ${engineLabel(aud.engine)}`];
+    if (aud.sref) memoParts.push(aud.sref);
+    if (aud.text) memoParts.push(`「${String(aud.text).slice(0, 28)}」`);
+    $("batchKeepMemo").value = memoParts.join(" / ");
+    $("batchKeepFavorite").checked = false;
+    $("batchKeepFeedback").textContent = "";
+
+    const defaultGender = inferDefaultGender(ch, cast);
+    document.querySelectorAll('input[name="batchKeepGender"]').forEach((rb) => {
+      rb.checked = rb.value === defaultGender;
+    });
+
+    const audioWrap = $("batchKeepAudioWrap");
+    const audioEl = $("batchKeepAudio");
+    audioEl.src = `${aud.audio_url}?t=${Date.now()}`;
+    audioWrap.classList.remove("hidden");
+
+    $("batchKeepModal").classList.remove("hidden");
+    setTimeout(() => {
+      $("batchKeepName").focus();
+      $("batchKeepName").select();
+    }, 20);
   }
 
   function resolveVoiceStableForPreview(ch, chosen) {
@@ -1242,6 +1437,57 @@
     $("batchKeepFeedback").textContent = "";
 
     try {
+      if (ctx.mode === "wav_ref") {
+        const assignToChar = Boolean($("batchKeepAssignToChar")?.checked);
+        const saved = await shared().apiJson("/api/library", {
+          method: "POST",
+          body: JSON.stringify({
+            generation_id: ctx.aud.generation_id,
+            name,
+            gender,
+            favorite,
+            memo,
+            save_as_wav_ref: true,
+            source_character_id: ctx.ch.character_id,
+            source_character_name: ctx.ch.display_name,
+          }),
+        });
+        batchState.lastKeepGender = gender;
+        await shared().loadLibrary();
+        refreshBatchLibraryDropdowns();
+        shared().refreshStatus();
+
+        const savedItem = saved?.item || {};
+        if (assignToChar && savedItem.id) {
+          const targetCast = batchState.castMap[ctx.ch.character_id];
+          if (targetCast) {
+            targetCast.voice_mode = "library";
+            targetCast.library_item_id = savedItem.id;
+            targetCast.library_use_mode = "wav";
+            scheduleSaveCast();
+            renderProjectSummary();
+            renderCharacters();
+          }
+        }
+        const sourceCard = ctx.card;
+        closeKeepModal();
+        showBatchInfo(
+          `声ライブラリへWAV登録しました: 「${savedItem.name || name}」${assignToChar ? `（${ctx.ch.display_name} の参照音声に切替済み）` : " — 全エンジンの「声ライブラリから選択」からすぐ呼び出せます。"}`
+        );
+        if (sourceCard) {
+          const wavBtn = sourceCard.querySelector(".char-btn-save-wav");
+          if (wavBtn) {
+            wavBtn.classList.add("is-saved");
+            wavBtn.textContent = "💾 登録済 ✓";
+            setTimeout(() => {
+              wavBtn.classList.remove("is-saved");
+              wavBtn.textContent = "💾 ライブラリに登録（WAV）";
+            }, 2200);
+          }
+        }
+        return;
+      }
+
       let genId = ctx.src.matchedAudition?.generation_id || null;
       if (!genId) {
         $("batchKeepFeedback").textContent = "1行試聴WAVを実推論しています...";
@@ -1342,6 +1588,12 @@
     if (audBtn) {
       audBtn.disabled = isBusy;
       audBtn.textContent = isBusy ? "生成中..." : "▶ 1行テスト試聴";
+    }
+
+    const saveWavBtn = card.querySelector(".char-btn-save-wav");
+    if (saveWavBtn) {
+      const hasWav = Boolean(batchState.auditionResults[cid]?.generation_id);
+      saveWavBtn.disabled = !hasWav || isBusy;
     }
   }
 
@@ -1492,7 +1744,7 @@
       syncCardBusyButtons(cid, card);
     }
 
-    const proceed = await shared().ensureVramReadyBeforeInference();
+    const proceed = isCpuEngine(cast.engine) ? true : await shared().ensureVramReadyBeforeInference();
     if (!proceed) {
       if (!opts.skipBusyGuard) {
         batchState.auditionBusy[cid] = false;
@@ -1501,11 +1753,22 @@
       return;
     }
 
+    const libItems = shared().getLibraryItems();
+    const usesSpeakerEmbed =
+      (cast.voice_mode === "file" && String(cast.ref_path || "").trim().toLowerCase().endsWith(".speaker.safetensors")) ||
+      (cast.voice_mode === "library" &&
+        (cast.library_use_mode || "auto") !== "wav" &&
+        Boolean(libItems.find((x) => x.id === cast.library_item_id && x.ref_kind === "speaker_embed" && x.ref_saved_file)));
+
     const btn = card.querySelector(".char-btn-audition");
     const wrap = card.querySelector(".char-aud-player-wrap");
     btn.disabled = true;
     btn.textContent = "生成中...";
-    wrap.innerHTML = `<span class="spinner-text">推論中...</span>`;
+    wrap.innerHTML = `<span class="spinner-text">${
+      usesSpeakerEmbed && cast.engine !== "v5-small"
+        ? ".speaker.safetensors 変換確認・推論中..."
+        : "推論中..."
+    }</span>`;
 
     try {
       const res = await shared().apiJson("/api/batch/preview-line", {
@@ -1535,6 +1798,9 @@
       if (up.tail_cut_suspect) {
         guardNotes.push(`⚠ 語尾注意(${up.tail_last_50ms_db}dB)`);
       }
+      if (res.ref_kind === "speaker_embed" && typeof up.voice_gguf_cache_hit === "boolean") {
+        guardNotes.push(up.voice_gguf_cache_hit ? "Embedキャッシュ" : "Embed新規変換");
+      }
       const guardText = guardNotes.length > 0 ? ` [${guardNotes.join(" / ")}]` : "";
       const gMeta = batchState.gachaMeta[cid];
       const normResSref = normalizeSrefInput(res.sref);
@@ -1543,9 +1809,11 @@
         gMeta && gMeta.sref && normResSref === normalizeSrefInput(gMeta.sref)
           ? ` · ${gModePrefix}Band ${gMeta.band}${gMeta.min_distance != null ? ` / 距離 ${gMeta.min_distance}` : ""}`
           : "";
+      const rtfxStr = res.elapsed_sec > 0 ? ` · RTFx ${(res.duration_sec / res.elapsed_sec).toFixed(1)}x` : "";
+      const decStr = up.codec_decoder ? ` / ${up.codec_decoder}` : "";
       wrap.innerHTML = `
         <audio controls autoplay src="${res.audio_url}?t=${Date.now()}" class="audio-player batch-audition-player"></audio>
-        <span class="hint">${res.duration_sec}s / 推論 ${res.elapsed_sec}s (${shared().escapeHtml(res.engine)})${shared().escapeHtml(gMetaText)}${shared().escapeHtml(guardText)}</span>
+        <span class="hint">${res.duration_sec}s / 推論 ${res.elapsed_sec}s${rtfxStr} (${shared().escapeHtml(engineLabel(res.engine))}${shared().escapeHtml(decStr)})${shared().escapeHtml(gMetaText)}${shared().escapeHtml(guardText)}</span>
       `;
       updateCardKeepButtonState(cid, card);
       shared().refreshStatus();
@@ -1564,7 +1832,7 @@
     if (!batchState.project) return;
     const scope = $("batchBulkEngineScope")?.value || "visible";
     const targetEngine = $("batchBulkEngineTarget")?.value || "v5-sref";
-    if (!isSrefEngine(targetEngine)) return;
+    if (!ALL_ENGINES.has(targetEngine)) return;
 
     let targets = [];
     if (scope === "visible") {
@@ -1577,24 +1845,53 @@
 
     let changed = 0;
     let srefChanged = 0;
+    let srefCleared = 0;
+    let embedPreserved = 0;
+    let voiceGgufWarnCount = 0;
     targets.forEach((ch) => {
       const cast = batchState.castMap[ch.character_id];
       if (!cast || cast.engine === targetEngine) return;
-      if (cast.voice_mode === "sref") srefChanged += 1;
-      if (cast.voice_mode === "voice_caption") cast.voice_mode = "unassigned";
+      if (cast.voice_mode === "sref") {
+        if (isSrefEngine(targetEngine)) {
+          srefChanged += 1;
+        } else {
+          cast.voice_mode = "unassigned";
+          srefCleared += 1;
+        }
+      }
+      if (cast.voice_mode === "voice_caption" && !supportsVoiceCaption(targetEngine)) {
+        cast.voice_mode = "unassigned";
+      }
+      if (cast.voice_mode === "file") {
+        const lowerPath = String(cast.ref_path || "").trim().toLowerCase();
+        if (lowerPath.endsWith(".speaker.safetensors")) {
+          embedPreserved += 1;
+        } else if (lowerPath.endsWith(".voice.gguf")) {
+          voiceGgufWarnCount += 1;
+        }
+      }
       cast.engine = targetEngine;
       changed += 1;
     });
 
     if (changed === 0) {
-      showBatchInfo(`変更対象のキャラクターはありませんでした（すでに ${targetEngine} です）。`);
+      showBatchInfo(`変更対象のキャラクターはありませんでした（すでに ${engineLabel(targetEngine)} です）。`);
       return;
     }
-    const seedNote =
-      srefChanged > 0
-        ? `（※ sref 指定 ${srefChanged}キャラは同じシードでもエンジン間で別の声になります）`
-        : "";
-    showBatchInfo(`${changed} キャラクターのエンジンを ${targetEngine} に一括変更しました。${seedNote}`);
+    const notes = [];
+    if (srefChanged > 0) {
+      notes.push(`（※ sref 指定 ${srefChanged}キャラは同じシードでもエンジン間で別の声になります）`);
+    }
+    if (srefCleared > 0) {
+      notes.push(`（※ sref 指定だった ${srefCleared}キャラは未割当になりました。参照WAV / .speaker.safetensors / Voice Caption を指定してください）`);
+    }
+    if (embedPreserved > 0) {
+      notes.push(`（.speaker.safetensors ${embedPreserved}キャラは ${engineLabel(targetEngine)} 用にそのまま引き継がれました）`);
+    }
+    if (voiceGgufWarnCount > 0) {
+      notes.push(`（⚠ .voice.gguf 指定 ${voiceGgufWarnCount}キャラは別モデル向けファイルだと不一致エラーになるため、元の .speaker.safetensors または .wav の指定を推奨します）`);
+    }
+    showBatchInfo(`${changed} キャラクターのエンジンを ${engineLabel(targetEngine)} に一括変更しました。${notes.join(" ")}`);
     scheduleSaveCast();
     renderProjectSummary();
     renderCharacters();
@@ -1723,7 +2020,10 @@
       }
     }
 
-    const proceed = await shared().ensureVramReadyBeforeInference();
+    const usesAnyGpu = assignedTargets.some(
+      (c) => !isCpuEngine(batchState.castMap[c.character_id]?.engine)
+    );
+    const proceed = usesAnyGpu ? await shared().ensureVramReadyBeforeInference() : true;
     if (!proceed) return;
 
     try {
@@ -1774,7 +2074,9 @@
     $("batchProgressCount").textContent = `${done} / ${total} 行 (成功 ${snap.completed || 0} / 失敗 ${snap.error_count || 0})`;
     $("batchProgressElapsed").textContent = `経過: ${Number(snap.elapsed_sec || 0).toFixed(1)}s`;
 
-    if (isRunning && snap.current_line_id) {
+    if (isRunning && snap.last_message && snap.last_message.includes("変換中")) {
+      $("batchProgressDetail").textContent = snap.last_message;
+    } else if (isRunning && snap.current_line_id) {
       $("batchProgressDetail").textContent =
         `処理中: [${snap.current_line_id}] ${snap.current_speaker_name || snap.current_speaker_id} (${snap.current_engine}) — ${snap.current_text_preview || ""}`;
     } else {
@@ -1786,6 +2088,13 @@
     if (snap.skipped_unassigned) subParts.push(`未割当スキップ: ${snap.skipped_unassigned}行`);
     if (snap.tail_retry_lines) subParts.push(`語尾リトライ: ${snap.tail_retry_lines}行 (${snap.tail_retry_attempts || 0}回)`);
     if (snap.warning_count) subParts.push(`語尾注意: ${snap.warning_count}行`);
+    if (snap.engine_timings && typeof snap.engine_timings === "object") {
+      Object.entries(snap.engine_timings).forEach(([eid, t]) => {
+        if (t && t.count) {
+          subParts.push(`${engineLabel(eid)}: ${t.count}行 平均${Number(t.avg_sec_per_line).toFixed(2)}s (RTFx ${Number(t.rtfx).toFixed(1)}x)`);
+        }
+      });
+    }
     $("batchProgressSubStats").textContent = subParts.join(" / ");
 
     if (Array.isArray(snap.errors) && snap.errors.length > 0) {
@@ -2490,6 +2799,10 @@
     ].forEach((id) => {
       $(id).addEventListener("change", saveBatchSrefSettings);
     });
+
+    if ($("batchPddCodecDecoder")) {
+      $("batchPddCodecDecoder").addEventListener("change", saveBatchPddDecoderSetting);
+    }
 
     document.querySelectorAll('input[name="batchTargetMode"]').forEach((rb) => {
       rb.addEventListener("change", () => {
