@@ -356,11 +356,13 @@ def is_cast_entry_assigned(entry: dict[str, Any] | None) -> bool:
         ref_path = (entry.get("ref_path") or "").strip()
         if not ref_path:
             return False
-        if engine == "v5-small" and ref_path.lower().endswith(_VOICE_GGUF_SUFFIX):
+        if engine in ("v5-small", "v5-pytorch") and ref_path.lower().endswith(_VOICE_GGUF_SUFFIX):
             return False
         return True
     if mode == "voice_caption":
-        return _supports_voice_caption(engine) and bool((entry.get("voice_caption") or "").strip())
+        if not _supports_voice_caption(engine):
+            return False
+        return bool((entry.get("voice_caption") or "").strip())
     return False
 
 
@@ -914,8 +916,11 @@ def resolve_cast_to_request(
                     raise ValueError("選択したライブラリ項目には sref 情報がありません。")
                 use_sref = True
             elif use_mode == "auto":
-                # Same-engine sref items inherit the seed verbatim; cross-engine falls back to WAV
-                if item_sref and not item.get("ref_kind") and item.get("engine") == engine:
+                # Same-engine sref items inherit verbatim; v5-pytorch also inherits v5-sref seeds
+                same_sref_family = item.get("engine") == engine or (
+                    engine == "v5-pytorch" and item.get("engine") == "v5-sref"
+                )
+                if item_sref and not item.get("ref_kind") and same_sref_family:
                     use_sref = True
 
             if use_sref:
@@ -1006,7 +1011,7 @@ def resolve_cast_to_request(
 
     if mode == "sref":
         if not _is_sref_engine(engine):
-            raise ValueError("sref 指定は v4.1-sref / v5-sref エンジン専用です。")
+            raise ValueError("sref 指定は v4.1-sref / v5-sref / v5-pytorch エンジン専用です。")
         sref = norm["sref"]
         if not sref:
             raise ValueError("sref シードまたはブレンドを指定してください。")
@@ -1057,7 +1062,7 @@ def resolve_cast_to_request(
 
     if mode == "voice_caption":
         if not _supports_voice_caption(engine):
-            raise ValueError("Voice Caption 指定は v5-Small / v5-pdd4 / v5-pdd2 エンジン専用です。")
+            raise ValueError("Voice Caption 指定は v5-Small / PyTorch (CUDA) / v5-pdd4 / v5-pdd2 エンジン専用です。")
         vc = norm["voice_caption"]
         if not vc:
             raise ValueError("Voice Caption を入力してください。")

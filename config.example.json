@@ -17,6 +17,22 @@
     "codec_device": "cuda",
     "codec_precision": "fp32"
   },
+  "v5_pytorch": {
+    "model_id": "v5-small",
+    "codec_decoder": "fast-24k",
+    "model_device": "cuda",
+    "model_precision": "bf16",
+    "codec_device": "cuda",
+    "codec_precision": "fp32",
+    "low_vram": false,
+    "pin_memory": true,
+    "sref_prior": "p2_gmm_compat",
+    "server_host": "127.0.0.1",
+    "server_port": 18090,
+    "peak_headroom_db": -1.0,
+    "strip_outer_brackets": true,
+    "default_duration_scale": 1.0
+  },
   "sref": {
     "speech_bin": "bin/speech.exe",
     "gguf_path": "models/gguf/Irodori-TTS-884M-sref-v4.1-Q8_0.gguf",

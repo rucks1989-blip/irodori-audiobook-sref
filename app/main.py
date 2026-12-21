@@ -31,7 +31,9 @@ from .config import (
     FRONTEND_DIR,
     HF_CACHE_DIR,
     ROOT_DIR,
+    SREF_V5_WEIGHTS_DIR,
     TEMP_DIR,
+    TEMP_SREF_EXPORTS_DIR,
     ensure_runtime_dirs,
     load_config,
     record_recent_project,
@@ -39,6 +41,7 @@ from .config import (
 )
 from .engines.base import EngineId, GenerateRequestData
 from .engines.manager import EngineManager
+from .engines.registry import export_pytorch_catalog
 from .library_store import (
     delete_library_item,
     get_library_audio_path,
@@ -82,6 +85,7 @@ from .sref_prior import (
     pick_diverse_srefs_bulk,
     resolve_gguf_path_for_engine,
 )
+from .sref_pytorch import export_sref_speaker_safetensors
 from .temp_store import cleanup_old_temp, wav_path_for
 
 ensure_runtime_dirs()
@@ -116,12 +120,24 @@ class GenerateBody(BaseModel):
 
 
 class GachaBody(BaseModel):
-    engine: Literal["v4.1-sref", "v5-sref"] = "v4.1-sref"
+    engine: Literal["v4.1-sref", "v5-sref", "v5-pytorch"] = "v4.1-sref"
     text: str
     style_caption: str | None = None
     seeds: list[int] = Field(default_factory=list)
     temperature: float = 1.0
     params: dict[str, Any] = Field(default_factory=dict)
+
+
+class PyTorchDownloadBody(BaseModel):
+    kind: Literal["model", "decoder", "sref", "all"] = "all"
+    asset_id: str | None = None
+
+
+class PyTorchSrefExportBody(BaseModel):
+    sref: str
+    prior_mode: Literal["p2_gmm_compat", "p2_gmm_demo", "p3c_flow"] = "p2_gmm_compat"
+    filename: str | None = None
+    set_as_ref: bool = False
 
 
 class LibraryCreateBody(BaseModel):
@@ -217,14 +233,14 @@ class SrefBulkTarget(BaseModel):
 
 
 class BatchSrefBulkAssignBody(BaseModel):
-    engine: Literal["v4.1-sref", "v5-sref"] = "v4.1-sref"
+    engine: Literal["v4.1-sref", "v5-sref", "v5-pytorch"] = "v4.1-sref"
     temperature: float = DEFAULT_GACHA_TEMPERATURE
     existing_srefs: list[str] = Field(default_factory=list)
     targets: list[SrefBulkTarget] = Field(default_factory=list)
 
 
 class BatchSrefGachaOneBody(BaseModel):
-    engine: Literal["v4.1-sref", "v5-sref"] = "v4.1-sref"
+    engine: Literal["v4.1-sref", "v5-sref", "v5-pytorch"] = "v4.1-sref"
     gender: Literal["male", "female", "unknown"] = "unknown"
     mode: Literal["standard", "contrast"] = "standard"
     temperature: float = DEFAULT_GACHA_TEMPERATURE
@@ -291,6 +307,103 @@ def api_gpu_processes() -> dict[str, Any]:
 @app.post("/api/engines/unload")
 def api_unload_engines() -> dict[str, Any]:
     return engine_manager.unload_all()
+
+
+@app.get("/api/pytorch/assets")
+def api_pytorch_assets() -> dict[str, Any]:
+    cfg = load_config()
+    return {
+        **engine_manager.pytorch_engine.inspect_assets(cfg),
+        "catalog": export_pytorch_catalog(),
+        "config": cfg.v5_pytorch.model_dump(mode="json"),
+    }
+
+
+@app.post("/api/pytorch/download")
+def api_pytorch_download(body: PyTorchDownloadBody) -> dict[str, Any]:
+    try:
+        return engine_manager.pytorch_engine.start_download(body.kind, body.asset_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/pytorch/download/status")
+def api_pytorch_download_status() -> dict[str, Any]:
+    return engine_manager.pytorch_engine.download_status()
+
+
+def _safe_export_stem(raw: str | None, sref_str: str) -> str:
+    base = (raw or "").strip()
+    if base.lower().endswith(SPEAKER_EMBED_SUFFIX):
+        base = base[: -len(SPEAKER_EMBED_SUFFIX)]
+    if base.lower().endswith(".safetensors"):
+        base = base[: -len(".safetensors")]
+    if not base:
+        sanitized = "".join(c if c.isalnum() or c in "-_" else "_" for c in sref_str)
+        base = sanitized.strip("_")[:48] or "sref_voice"
+    else:
+        base = "".join(c if c.isalnum() or c in "-_" else "_" for c in base).strip("_")[:60] or "sref_voice"
+    return f"{base}{SPEAKER_EMBED_SUFFIX}"
+
+
+@app.post("/api/pytorch/sref/export")
+async def api_pytorch_sref_export(body: PyTorchSrefExportBody) -> dict[str, Any]:
+    TEMP_SREF_EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    filename = _safe_export_stem(body.filename, body.sref)
+    out_path = TEMP_SREF_EXPORTS_DIR / filename
+    try:
+        result = await asyncio.to_thread(
+            export_sref_speaker_safetensors,
+            body.sref,
+            out_path,
+            prior_mode=body.prior_mode,
+            download=True,
+            write_sidecar=True,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    resp: dict[str, Any] = {
+        **result,
+        "download_url": f"/api/pytorch/sref/download/{quote(out_path.name)}",
+    }
+    if body.set_as_ref:
+        ref_meta = create_reference_from_file(
+            out_path,
+            filename=out_path.name,
+            kind="speaker_embed",
+            source="upload",
+        )
+        resp["ref"] = ref_meta
+    return resp
+
+
+@app.get("/api/pytorch/sref/download/{filename}")
+def api_pytorch_sref_download(filename: str):
+    clean = Path(filename).name
+    if not clean or clean != filename or not clean.lower().endswith(SPEAKER_EMBED_SUFFIX):
+        raise HTTPException(status_code=400, detail="不正なファイル名です。")
+    root = TEMP_SREF_EXPORTS_DIR.resolve()
+    target = (root / clean).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="不正なファイルパスです。") from exc
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="エクスポート済みファイルが見つかりません。")
+    encoded = quote(clean, safe="")
+    headers = {
+        "Content-Disposition": (
+            f"attachment; filename=\"speaker.speaker.safetensors\"; filename*=UTF-8''{encoded}"
+        )
+    }
+    return FileResponse(target, media_type="application/octet-stream", headers=headers)
 
 
 class LocalReferenceBody(BaseModel):
@@ -659,6 +772,10 @@ def api_batch_capabilities() -> dict[str, Any]:
             "default_duration_scale": cfg.v5_pdd4_gpu.default_duration_scale,
             "tail_guard_enabled": cfg.v5_pdd4_gpu.tail_guard_enabled,
         },
+        "pytorch_settings": {
+            **cfg.v5_pytorch.model_dump(mode="json"),
+            "catalog": export_pytorch_catalog(),
+        },
     }
 
 
@@ -789,12 +906,20 @@ def api_batch_project_inherit_apply(body: BatchProjectInheritApplyBody) -> dict[
 @app.get("/api/batch/sref-bands")
 def api_batch_sref_bands() -> dict[str, Any]:
     engines: dict[str, Any] = {}
-    for eng in ("v4.1-sref", "v5-sref"):
-        try:
-            gguf = resolve_gguf_path_for_engine(eng)
-            available = gguf.is_file()
-        except Exception:
-            available = False
+    for eng in ("v4.1-sref", "v5-sref", "v5-pytorch"):
+        if eng == "v5-pytorch":
+            npz_ok = (SREF_V5_WEIGHTS_DIR / "P2_gmm.npz").is_file()
+            try:
+                gguf_ok = resolve_gguf_path_for_engine("v5-sref").is_file()
+            except Exception:
+                gguf_ok = False
+            available = npz_ok or gguf_ok
+        else:
+            try:
+                gguf = resolve_gguf_path_for_engine(eng)
+                available = gguf.is_file()
+            except Exception:
+                available = False
         engines[eng] = {
             "available": available,
             "bands": {g: list(bs) for g, bs in GENDER_BANDS[eng].items()},

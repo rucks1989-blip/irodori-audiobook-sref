@@ -5,6 +5,7 @@ from typing import Any, Literal
 
 EngineId = Literal[
     "v5-small",
+    "v5-pytorch",
     "v4.1-sref",
     "v5-sref",
     "v5-pdd4-gpu",

@@ -23,7 +23,9 @@ from .batch_project import (
     save_batch_errors,
     save_batch_warnings,
 )
+from .config import load_config
 from .engines.manager import EngineManager
+from .engines.pytorch_engine import pytorch_group_key_for_cast
 from .engines.registry import all_engine_specs
 
 
@@ -226,8 +228,13 @@ class BatchJobManager:
 
         ordered_queue: list[dict[str, Any]] = []
         engine_summary_parts: list[str] = []
+        app_cfg = load_config()
         for eid, q_items in queues_by_engine.items():
             if q_items:
+                if eid == "v5-pytorch":
+                    q_items.sort(
+                        key=lambda t: pytorch_group_key_for_cast(app_cfg, t.get("cast"))
+                    )
                 ordered_queue.extend(q_items)
                 engine_summary_parts.append(f"{eid} {len(q_items)}件")
         if not ordered_queue and skipped_existing == 0:

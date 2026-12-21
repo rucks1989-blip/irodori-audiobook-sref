@@ -11,6 +11,89 @@ CodecDecoderId = Literal["w384-48k", "w768-48k", "original"]
 VALID_CODEC_DECODERS: tuple[CodecDecoderId, ...] = ("w384-48k", "w768-48k", "original")
 
 
+PYTORCH_MODELS: dict[str, dict[str, Any]] = {
+    "v5-small": {
+        "id": "v5-small",
+        "label": "v5-Small (RF / 可変Step)",
+        "repo_id": "Aratako/Irodori-TTS-v5-Small",
+        "kind": "rf",
+        "default_steps": 40,
+        "supports_voice_caption": True,
+        "supports_steps": True,
+        "supports_cfg": True,
+        "approx_mb": 4528,
+    },
+    "v5-small-mf": {
+        "id": "v5-small-mf",
+        "label": "v5-Small-MF (MeanFlow / 4step既定)",
+        "repo_id": "Aratako/Irodori-TTS-v5-Small-MF",
+        "kind": "meanflow",
+        "default_steps": 4,
+        "supports_voice_caption": False,
+        "supports_steps": True,
+        "supports_cfg": False,
+        "approx_mb": 4556,
+    },
+    "v5-pdd-4step": {
+        "id": "v5-pdd-4step",
+        "label": "PDD-4step (高速・固定4step)",
+        "repo_id": "dena-ai/Irodori-TTS-v5-Small-PDD-4step",
+        "kind": "pdd4",
+        "default_steps": 4,
+        "supports_voice_caption": True,
+        "supports_steps": False,
+        "supports_cfg": False,
+        "approx_mb": 4529,
+    },
+    "v5-pdd-2step": {
+        "id": "v5-pdd-2step",
+        "label": "PDD-2step (超高速・固定2step)",
+        "repo_id": "dena-ai/Irodori-TTS-v5-Small-PDD-2step",
+        "kind": "pdd2",
+        "default_steps": 2,
+        "supports_voice_caption": True,
+        "supports_steps": False,
+        "supports_cfg": False,
+        "approx_mb": 4528,
+    },
+}
+
+PYTORCH_DECODERS: dict[str, dict[str, Any]] = {
+    "fast-24k": {
+        "id": "fast-24k",
+        "label": "Fast-Decoder (24kHz・既定)",
+        "repo_id": "Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder",
+        "sample_rate": 24000,
+        "approx_mb": 140,
+    },
+    "original-48k": {
+        "id": "original-48k",
+        "label": "Original (48kHz・高音質)",
+        "repo_id": "Aratako/Semantic-DACVAE-Japanese-32dim",
+        "sample_rate": 48000,
+        "approx_mb": 410,
+    },
+}
+
+PYTORCH_SREF_PRIORS: dict[str, dict[str, Any]] = {
+    "p2_gmm_compat": {
+        "id": "p2_gmm_compat",
+        "label": "speech.cpp互換 P2_gmm (MT19937_64・既定)",
+        "description": "v5-Sref (speech.cpp) のシード・ブレンド・性別ガチャと同一の声を再現",
+    },
+    "p2_gmm_demo": {
+        "id": "p2_gmm_demo",
+        "label": "Demo P2_gmm (NumPy PCG64)",
+        "description": "p1atdev Sref-Demo Space の P2_gmm と完全一致",
+    },
+    "p3c_flow": {
+        "id": "p3c_flow",
+        "label": "P3c Flow (24step Heun ODE)",
+        "description": "連続 Flow Prior（滑らかな補間向け・PCG64）",
+    },
+}
+
+
 @dataclass(frozen=True)
 class EngineSpec:
     engine_id: str
@@ -33,6 +116,7 @@ class EngineSpec:
     max_wav_seconds: float
     batch_order: int
     voice_cache_bucket: str
+    supports_pytorch_selector: bool = False
 
     def to_public_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -195,6 +279,29 @@ ENGINE_SPECS: tuple[EngineSpec, ...] = (
         batch_order=7,
         voice_cache_bucket="v5-small",
     ),
+    EngineSpec(
+        engine_id="v5-pytorch",
+        label="PyTorch (CUDA)",
+        sub_label="選択式モデル",
+        backend="pytorch",
+        config_key="v5_pytorch",
+        generation="v5",
+        device_mode="cuda",
+        uses_gpu=True,
+        supports_sref=True,
+        supports_voice_caption=True,
+        supports_v5_tags=True,
+        supports_steps=True,
+        supports_cfg=True,
+        supports_voice_stable=False,
+        supports_codec_decoder=False,
+        default_codec_decoder=None,
+        codec_decoder_choices=(),
+        max_wav_seconds=120.0,
+        batch_order=8,
+        voice_cache_bucket="v5-pytorch",
+        supports_pytorch_selector=True,
+    ),
 )
 
 _SPEC_BY_ID: dict[str, EngineSpec] = {spec.engine_id: spec for spec in ENGINE_SPECS}
@@ -246,6 +353,19 @@ def is_pdd_engine(engine_id: str | None) -> bool:
 def supports_voice_caption(engine_id: str | None) -> bool:
     spec = try_get_engine_spec(engine_id)
     return bool(spec and spec.supports_voice_caption)
+
+
+def is_pytorch_selector_engine(engine_id: str | None) -> bool:
+    spec = try_get_engine_spec(engine_id)
+    return bool(spec and spec.supports_pytorch_selector)
+
+
+def export_pytorch_catalog() -> dict[str, Any]:
+    return {
+        "models": list(PYTORCH_MODELS.values()),
+        "decoders": list(PYTORCH_DECODERS.values()),
+        "sref_priors": list(PYTORCH_SREF_PRIORS.values()),
+    }
 
 
 def export_engine_catalog() -> dict[str, dict[str, Any]]:

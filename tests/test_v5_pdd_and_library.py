@@ -61,6 +61,7 @@ class TestRegistryAndConfig(unittest.TestCase):
                 "v5-pdd4-cpu",
                 "v5-pdd2-cpu",
                 "v5-small",
+                "v5-pytorch",
             ),
         )
         catalog = export_engine_catalog()

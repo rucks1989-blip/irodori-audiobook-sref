@@ -14,6 +14,7 @@
   const CPU_ENGINES = new Set(["v5-pdd4-cpu", "v5-pdd2-cpu"]);
   const ALL_ENGINES = new Set([
     "v5-small",
+    "v5-pytorch",
     "v4.1-sref",
     "v5-sref",
     "v5-pdd4-gpu",
@@ -21,9 +22,19 @@
     "v5-pdd2-gpu",
     "v5-pdd2-cpu",
   ]);
+  const PYTORCH_MODEL_META = {
+    "v5-small": { label: "v5-Small (RF / 可変Step)", defaultSteps: 40, supportsVoiceCaption: true, supportsSteps: true, supportsCfg: true },
+    "v5-small-mf": { label: "v5-Small-MF (MeanFlow / 4step既定)", defaultSteps: 4, supportsVoiceCaption: false, supportsSteps: true, supportsCfg: false },
+    "v5-pdd-4step": { label: "PDD-4step (高速・固定4step)", defaultSteps: 4, supportsVoiceCaption: true, supportsSteps: false, supportsCfg: false },
+    "v5-pdd-2step": { label: "PDD-2step (超高速・固定2step)", defaultSteps: 2, supportsVoiceCaption: true, supportsSteps: false, supportsCfg: false },
+  };
+
+  function isPytorchSelectorEngine(engine) {
+    return engine === "v5-pytorch";
+  }
 
   function isSrefEngine(engine) {
-    return engine === "v4.1-sref" || engine === "v5-sref";
+    return engine === "v4.1-sref" || engine === "v5-sref" || engine === "v5-pytorch";
   }
 
   function isPddEngine(engine) {
@@ -35,15 +46,16 @@
   }
 
   function supportsVoiceCaption(engine) {
-    return engine === "v5-small" || isPddEngine(engine);
+    return engine === "v5-small" || engine === "v5-pytorch" || isPddEngine(engine);
   }
 
   function supportsV5Tags(engine) {
-    return engine === "v5-small" || engine === "v5-sref" || isPddEngine(engine);
+    return engine === "v5-small" || engine === "v5-pytorch" || engine === "v5-sref" || isPddEngine(engine);
   }
 
   function configKeyForEngine(engine) {
     if (engine === "v5-small") return "v5";
+    if (engine === "v5-pytorch") return "v5_pytorch";
     if (engine === "v4.1-sref") return "sref";
     if (engine === "v5-sref") return "v5_sref";
     if (engine === "v5-pdd4-gpu") return "v5_pdd4_gpu";
@@ -55,6 +67,12 @@
 
   function engineBadgeLabel(engine) {
     if (engine === "v5-small") return "v5-Small (PyTorch BF16)";
+    if (engine === "v5-pytorch") {
+      const m = $("pytorchModelSelect")?.value || state.pytorchModel || "v5-small";
+      const d = $("pytorchDecoderSelect")?.value || state.pytorchDecoder || "fast-24k";
+      const p = ($("pytorchPrecisionSelect")?.value || state.pytorchPrecision || "bf16").toUpperCase();
+      return `PyTorch (${m} / ${d} / ${p})`;
+    }
     if (engine === "v5-sref") return "v5-Sref (speech.cpp)";
     if (engine === "v5-pdd4-gpu") return "v5-pdd4 (GPU / Vulkan 4step)";
     if (engine === "v5-pdd4-cpu") return "v5-pdd4 (CPU 4step / VRAM 0)";
@@ -66,8 +84,15 @@
   const state = {
     genderTab: "male", // "male" | "female" | "all" | "favorite"
     lastSpeechGender: "male", // "male" | "female"
-    engine: "v5-small", // "v5-small" | "v4.1-sref" | "v5-sref"
-    voiceInputMode: "standard", // "standard" | "ref_file"
+    engine: "v5-small",
+    voiceInputMode: "standard", // "standard" | "sref_direct" | "ref_file"
+    pytorchModel: "v5-small",
+    pytorchDecoder: "fast-24k",
+    pytorchPrecision: "bf16",
+    pytorchLowVram: false,
+    pytorchSrefPrior: "p2_gmm_compat",
+    pytorchAssets: null,
+    pytorchDlTimer: null,
     refFile: null,
     refCacheReady: null,
     isGenerating: false,
@@ -162,7 +187,7 @@
   }
 
   function expectedGenForEngine(engine) {
-    if (engine === "v5-small" || engine === "v5-sref" || isPddEngine(engine)) return "v5";
+    if (engine === "v5-small" || engine === "v5-pytorch" || engine === "v5-sref" || isPddEngine(engine)) return "v5";
     if (engine === "v4.1-sref") return "v4.1";
     return null;
   }
@@ -172,13 +197,14 @@
       return null;
     }
     const kind = state.refFile.kind;
-    if (state.engine === "v5-small") {
+    if (state.engine === "v5-small" || state.engine === "v5-pytorch") {
+      const label = state.engine === "v5-pytorch" ? "PyTorch (CUDA)" : "v5-Small (PyTorch)";
       if (kind === "voice_gguf") {
         return {
           blocked: true,
           suggestV5: false,
           message:
-            "v5-Small (PyTorch) モードは .voice.gguf に非対応です。v5-Sref / v4.1-Sref に切り替えるか、.speaker.safetensors / .wav を使用してください。",
+            `${label} モードは .voice.gguf に非対応です。v5-Sref / v4.1-Sref に切り替えるか、.speaker.safetensors / .wav を使用してください。`,
         };
       }
       if (kind === "speaker_embed") {
@@ -187,7 +213,7 @@
           return {
             blocked: false,
             suggestV5: false,
-            message: `⚠ 世代違いの可能性があります（検出: ${detected} 系用 / 選択中: v5-Small）。`,
+            message: `⚠ 世代違いの可能性があります（検出: ${detected} 系用 / 選択中: ${label}）。`,
           };
         }
       }
@@ -342,7 +368,7 @@
       cacheBadgeEl.textContent = "";
       return;
     }
-    if (state.engine === "v5-small") {
+    if (state.engine === "v5-small" || state.engine === "v5-pytorch") {
       state.refCacheReady = true;
       cacheBadgeEl.textContent = "PyTorch 直接読込（変換不要）";
       cacheBadgeEl.classList.remove("hidden");
@@ -373,25 +399,52 @@
 
   function syncVoiceModeUi() {
     const isV5 = state.engine === "v5-small";
+    const isPt = isPytorchSelectorEngine(state.engine);
+    const ptMeta = PYTORCH_MODEL_META[state.pytorchModel] || PYTORCH_MODEL_META["v5-small"];
     const isV5Sref = state.engine === "v5-sref";
     const isPdd = isPddEngine(state.engine);
     const hasVoiceCaption = supportsVoiceCaption(state.engine);
     const hasV5Tags = supportsV5Tags(state.engine);
+
+    const srefDirectTab = $("tabVoiceSrefDirect");
+    if (srefDirectTab) srefDirectTab.classList.toggle("hidden", !isPt);
+
+    if (!isPt && state.voiceInputMode === "sref_direct") {
+      state.voiceInputMode = "standard";
+    }
+    if (isPt && !ptMeta.supportsVoiceCaption && state.voiceInputMode === "standard") {
+      state.voiceInputMode = "sref_direct";
+    }
+    const stdTab = $("tabVoiceStandard");
+    if (stdTab) {
+      stdTab.disabled = isPt && !ptMeta.supportsVoiceCaption;
+      stdTab.title = isPt && !ptMeta.supportsVoiceCaption
+        ? "v5-Small-MF は学習時に Voice Caption を使用していないため非対応です"
+        : "";
+    }
+
     const isRef = state.voiceInputMode === "ref_file";
+    const isPtSref = isPt && state.voiceInputMode === "sref_direct";
 
     document.querySelectorAll("#voiceInputModeTabs .subtab").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.voiceMode === state.voiceInputMode);
     });
     $("tabVoiceStandard").textContent = hasVoiceCaption
-      ? "Voice Caption 指定"
+      ? (isPt && !ptMeta.supportsVoiceCaption ? "Voice Caption（MF非対応）" : "Voice Caption 指定")
       : "Sref 指定（シード / ブレンド / ガチャ）";
 
-    $("v5VoicePanel").classList.toggle("hidden", !hasVoiceCaption || isRef);
-    $("srefVoicePanel").classList.toggle("hidden", hasVoiceCaption || isRef);
+    const showVcPanel = hasVoiceCaption && !isRef && !isPtSref;
+    const showSrefPanel = (!hasVoiceCaption && !isRef) || isPtSref;
+    $("v5VoicePanel").classList.toggle("hidden", !showVcPanel);
+    $("srefVoicePanel").classList.toggle("hidden", !showSrefPanel);
     $("refFileVoicePanel").classList.toggle("hidden", !isRef);
+    const ptSrefCtrls = $("pytorchSrefControls");
+    if (ptSrefCtrls) ptSrefCtrls.classList.toggle("hidden", !isPtSref);
 
     if (isRef) {
       $("voiceTargetLabel").textContent = "参照ファイル固定";
+    } else if (isPtSref) {
+      $("voiceTargetLabel").textContent = "sref (32×768 直結)";
     } else {
       $("voiceTargetLabel").textContent =
         state.lastSpeechGender === "male" ? "土台: 男性" : "土台: 女性";
@@ -399,6 +452,10 @@
 
     $("voiceHint").textContent = isRef
       ? "参照用の .wav / .speaker.safetensors / .voice.gguf（または右のライブラリ「🎙 参照にセット」）で声質を固定し、下の Style やセリフを変えて生成できます。"
+      : isPtSref
+      ? "sref: シードやブレンドから WAV を経由せずに (32,768) 話者埋め込みを生成し、選択中の PyTorch モデルへ直結します。"
+      : isPt
+      ? `PyTorch (CUDA) / ${ptMeta.label}: Voice Caption・sref: 直結・WAV / .speaker.safetensors に対応しています。`
       : isPdd
       ? "Voice Caption（言葉での声指定）または「ファイル参照」タブ（WAV / .speaker.safetensors / .voice.gguf）の両方に対応しています。"
       : isV5
@@ -407,7 +464,9 @@
       ? "v5-Sref のシード値（sref:9001）やブレンド、連続ガチャで声質を指定します（v5タグ・Style併用可）。"
       : "シード値（sref:12345）やブレンド、連続ガチャで声質を指定します。";
 
-    $("refEngineNotice").textContent = isV5
+    $("refEngineNotice").textContent = isPt
+      ? "PyTorch (CUDA) モード: .wav（ボイスクローン）と .speaker.safetensors（Speaker Inversion）に対応しています（.voice.gguf は非対応）。"
+      : isV5
       ? "v5-Small モード: .wav（ボイスクローン）と .speaker.safetensors（Speaker Inversion）に対応しています。"
       : isPdd
       ? `${engineBadgeLabel(state.engine)}: .wav（120秒以内・25MB以内）、.speaker.safetensors（自動変換キャッシュ対応）、.voice.gguf に対応しています（左タブで Voice Caption 指定も可）。`
@@ -415,27 +474,35 @@
       ? "v5-Sref (speech.cpp) モード: .wav（120秒以内・25MB以内）、.speaker.safetensors（自動変換キャッシュ対応）、.voice.gguf に対応しています。"
       : "v4.1-Sref (speech.cpp) モード: .wav（30秒以内・25MB以内）、.speaker.safetensors（v4.1系用・自動変換キャッシュ対応）、.voice.gguf に対応しています。";
 
+    const showSteps = isPt ? ptMeta.supportsSteps : !isPdd;
+    const showCfg = isPt ? ptMeta.supportsCfg : !isPdd;
     document.querySelectorAll(".steps-param").forEach((el) => {
-      el.classList.toggle("hidden", isPdd);
+      el.classList.toggle("hidden", !showSteps);
     });
     document.querySelectorAll(".cfg-param").forEach((el) => {
-      el.classList.toggle("hidden", isPdd);
+      el.classList.toggle("hidden", !showCfg);
     });
     document.querySelectorAll(".pdd-only-param").forEach((el) => {
       el.classList.toggle("hidden", !isPdd);
     });
     document.querySelectorAll(".v5-only-param").forEach((el) => {
-      el.classList.toggle("hidden", !isV5);
+      el.classList.toggle("hidden", !((isV5 || (isPt && ptMeta.supportsCfg))));
     });
     document.querySelectorAll(".v5-tag-param").forEach((el) => {
-      el.classList.toggle("hidden", !hasV5Tags || isPdd);
+      el.classList.toggle("hidden", !hasV5Tags || isPdd || (isPt && !ptMeta.supportsCfg));
     });
     document.querySelectorAll(".v5-caption-only-param").forEach((el) => {
-      el.classList.toggle("hidden", !isV5 || isRef || isPdd);
+      el.classList.toggle("hidden", !(((isV5 || (isPt && ptMeta.supportsCfg)) && !isRef && !isPtSref && !isPdd)));
     });
     document.querySelectorAll(".ref-or-sref-param").forEach((el) => {
-      el.classList.toggle("hidden", (isV5 && !isRef) || isPdd);
+      el.classList.toggle("hidden", ((isV5 && !isRef) || (isPt && (!ptMeta.supportsCfg || (!isRef && !isPtSref))) || isPdd));
     });
+    const noteEl = $("srefCrossEngineNote");
+    if (noteEl) {
+      noteEl.textContent = isPtSref
+        ? "※ speech.cpp互換 P2_gmm (MT19937_64) 選択時は v5-Sref のシード・ブレンドと同じ声を再現します。"
+        : "※ 同じシード番号でも v4.1-Sref と v5-Sref では別の声になります。";
+    }
 
     const compat = getRefCompatibilityIssue();
     if (compat) {
@@ -453,30 +520,36 @@
 
   function syncEngineUi() {
     const isV5 = state.engine === "v5-small";
+    const isPt = isPytorchSelectorEngine(state.engine);
     const isSref = isSrefEngine(state.engine);
     const isPdd = isPddEngine(state.engine);
     const hasV5Tags = supportsV5Tags(state.engine);
     document.querySelectorAll("#engineSwitch .engine-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.engine === state.engine);
     });
+    const ptBar = $("pytorchSelectorBar");
+    if (ptBar) ptBar.classList.toggle("hidden", !isPt);
     $("activeEngineBadge").textContent = engineBadgeLabel(state.engine);
     $("v5InlineTagRow").classList.toggle("hidden", !hasV5Tags);
-    $("styleHeading").textContent = isV5
+    $("styleHeading").textContent = isV5 || isPt
       ? "2. Style（演技枠・Style Caption）"
       : "2. Style（演技枠・--instructions）";
     const vsCb = $("paramVoiceStable");
     if (vsCb) {
-      vsCb.disabled = !isSref;
+      vsCb.disabled = !isSref || isPt;
     }
     const vsNote = $("voiceStableEngineNote");
     if (vsNote) {
-      vsNote.classList.toggle("hidden", isSref);
+      vsNote.classList.toggle("hidden", isSref && !isPt);
     }
     const decSel = $("paramCodecDecoder");
     if (decSel && isPdd && state.config) {
       const cfgKey = configKeyForEngine(state.engine);
       const cfgVal = cfgKey ? state.config[cfgKey]?.codec_decoder : null;
       if (cfgVal) decSel.value = cfgVal;
+    }
+    if (isPt) {
+      refreshPytorchAssets();
     }
     syncVoiceModeUi();
   }
@@ -934,6 +1007,34 @@
     const parsedSeed = seedRaw === "" ? null : parseInt(seedRaw, 10);
     const durRaw = $("paramDurationScale").value.trim();
     const isRef = state.voiceInputMode === "ref_file";
+    if (isPytorchSelectorEngine(state.engine)) {
+      const ptMeta = PYTORCH_MODEL_META[state.pytorchModel] || PYTORCH_MODEL_META["v5-small"];
+      const params = {
+        seed: parsedSeed !== null && Number.isFinite(parsedSeed) ? parsedSeed : null,
+        pytorch_model: state.pytorchModel,
+        pytorch_decoder: state.pytorchDecoder,
+        model_precision: state.pytorchPrecision,
+        low_vram: Boolean(state.pytorchLowVram),
+        sref_prior: state.pytorchSrefPrior,
+      };
+      if (durRaw !== "") {
+        params.duration_scale = safeNumber(durRaw, 1.0);
+      }
+      if (ptMeta.supportsSteps) {
+        params.num_steps = Math.max(1, Math.round(safeNumber($("paramSteps").value || String(ptMeta.defaultSteps), ptMeta.defaultSteps)));
+      }
+      if (ptMeta.supportsCfg) {
+        params.cfg_scale_text = safeNumber($("paramCfgText").value || "3.0", 3.0);
+        if (!isRef && state.voiceInputMode !== "sref_direct") {
+          params.cfg_scale_voice = safeNumber($("paramCfgVoice").value || "3.0", 3.0);
+        } else {
+          params.cfg_scale_speaker = safeNumber($("paramCfgSpeaker").value || "5.0", 5.0);
+        }
+        params.cfg_scale_style = safeNumber($("paramCfgStyle").value || "5.0", 5.0);
+        params.cfg_scale_tag = safeNumber($("paramCfgTag").value || "2.0", 2.0);
+      }
+      return params;
+    }
     if (isPddEngine(state.engine)) {
       const params = {
         seed: parsedSeed !== null && Number.isFinite(parsedSeed) ? parsedSeed : null,
@@ -990,6 +1091,11 @@
     $("resultDownloadLink").download = `koe_${data.generation_id}.wav`;
     const refNote = data.ref_filename ? ` | 参照: ${data.ref_filename}` : "";
     const vsNote = data.used_params?.voice_stable ? " | 声質安定ON" : "";
+    const ptNote = data.used_params?.pytorch_model
+      ? ` | ${data.used_params.pytorch_model}/${data.used_params.pytorch_decoder || ""} ${String(data.used_params.model_precision || "").toUpperCase()}${data.used_params.low_vram ? " low_vram" : ""}`
+      : "";
+    const srefPriorNote = data.used_params?.sref_prior ? ` | prior=${data.used_params.sref_prior}` : "";
+    const peakNote = data.used_params?.peak_attenuated ? ` | Peak抑制→${data.used_params.peak_after_db}dB` : "";
     const decNote = data.used_params?.codec_decoder ? ` | Decoder: ${data.used_params.codec_decoder}` : "";
     const devNote = data.used_params?.device ? ` (${data.used_params.device})` : "";
     const embedNote =
@@ -1000,7 +1106,7 @@
         : "";
     const rtfx = data.elapsed_sec > 0 ? (data.duration_sec / data.elapsed_sec).toFixed(2) : "-";
     $("resultMeta").textContent =
-      `Engine: ${data.engine}${devNote}${decNote}${refNote}${vsNote}${embedNote} | 時間: ${data.duration_sec}s | 推論: ${data.elapsed_sec}s (RTFx ${rtfx}x) | ${data.sample_rate}Hz`;
+      `Engine: ${data.engine}${devNote}${ptNote}${decNote}${srefPriorNote}${refNote}${vsNote}${embedNote}${peakNote} | 時間: ${data.duration_sec}s | 推論: ${data.elapsed_sec}s (RTFx ${rtfx}x) | ${data.sample_rate}Hz`;
     $("saveFeedback").textContent = "";
     if (!$("saveName").value.trim()) {
       if (data.ref_filename) {
@@ -1019,6 +1125,8 @@
   async function runSingleGenerate() {
     showError(null);
     const isRef = state.voiceInputMode === "ref_file";
+    const isPt = isPytorchSelectorEngine(state.engine);
+    const isPtSref = isPt && state.voiceInputMode === "sref_direct";
     if (isRef) {
       if (!state.refFile) {
         showError("参照ファイル（.wav / .speaker.safetensors / .voice.gguf）または声ライブラリの「🎙 参照にセット」を指定してください。");
@@ -1029,7 +1137,7 @@
         showError(compat.message);
         return;
       }
-    } else if (isSrefEngine(state.engine)) {
+    } else if (isPtSref || (!isPt && isSrefEngine(state.engine))) {
       const srefErr = validateSrefForGenerate($("srefFinalInput").value.trim());
       if (srefErr) {
         showError(srefErr);
@@ -1049,7 +1157,7 @@
     const defaultSpinnerText = "推論中...（初回はモデル読込に時間がかかります）";
     state.isGenerating = true;
     syncVoiceModeUi();
-    if (isRef && state.refFile?.kind === "speaker_embed" && state.engine !== "v5-small") {
+    if (isRef && state.refFile?.kind === "speaker_embed" && state.engine !== "v5-small" && !isPt) {
       spinner.textContent = state.refCacheReady
         ? "推論中...（Embedキャッシュ使用）"
         : `.speaker.safetensors を ${engineBadgeLabel(state.engine)} 用 .voice.gguf へ初回変換して推論中...`;
@@ -1059,12 +1167,14 @@
     spinner.classList.remove("hidden");
 
     try {
+      const useVc = (isPt ? state.voiceInputMode === "standard" : supportsVoiceCaption(state.engine)) && !isRef;
+      const useSref = isPtSref || (!isPt && isSrefEngine(state.engine) && !isRef);
       const payload = {
         engine: state.engine,
         text: $("ttsTextInput").value,
-        voice_caption: supportsVoiceCaption(state.engine) && !isRef ? $("voiceCaptionInput").value : null,
+        voice_caption: useVc ? $("voiceCaptionInput").value : null,
         style_caption: $("styleCaptionInput").value,
-        sref: isSrefEngine(state.engine) && !isRef ? $("srefFinalInput").value.trim() : null,
+        sref: useSref ? $("srefFinalInput").value.trim() : null,
         ref_id: isRef && state.refFile ? state.refFile.ref_id : null,
         params: collectParams(),
       };
@@ -1526,12 +1636,179 @@
     return srefCfg?.client_sentence_split ? "sentence" : "off";
   }
 
+  // ---------- PyTorch Assets & Sref Export ----------
+  async function refreshPytorchAssets() {
+    try {
+      const data = await apiJson("/api/pytorch/assets");
+      state.pytorchAssets = data;
+      renderPytorchAssetStatus(data);
+      renderSettingsPytorchAssets(data);
+      const dl = data.download;
+      if (dl && dl.status === "downloading" && !state.pytorchDlTimer) {
+        state.pytorchDlTimer = setInterval(async () => {
+          await refreshPytorchAssets();
+          const st = state.pytorchAssets?.download?.status;
+          if (st !== "downloading") {
+            clearInterval(state.pytorchDlTimer);
+            state.pytorchDlTimer = null;
+          }
+        }, 2000);
+      }
+    } catch {
+      // ignore transient error
+    }
+  }
+
+  function renderPytorchAssetStatus(data) {
+    const textEl = $("pytorchAssetStatusText");
+    const dlBtn = $("btnPytorchDownloadSelected");
+    if (!textEl || !data) return;
+
+    const mSel = $("pytorchModelSelect");
+    const dSel = $("pytorchDecoderSelect");
+    if (mSel && Array.isArray(data.models)) {
+      Array.from(mSel.options).forEach((opt) => {
+        const m = data.models.find((x) => x.id === opt.value);
+        if (m) opt.textContent = `${m.cached ? "✓" : "⬇"} ${m.label}`;
+      });
+    }
+    if (dSel && Array.isArray(data.decoders)) {
+      Array.from(dSel.options).forEach((opt) => {
+        const d = data.decoders.find((x) => x.id === opt.value);
+        if (d) opt.textContent = `${d.cached ? "✓" : "⬇"} ${d.label}`;
+      });
+    }
+
+    const dl = data.download || {};
+    if (dl.status === "downloading") {
+      textEl.textContent = `ダウンロード中: ${dl.message || dl.current_asset || ""}`;
+      if (dlBtn) dlBtn.classList.add("hidden");
+      return;
+    }
+    if (dl.status === "error") {
+      textEl.textContent = `取得エラー: ${dl.error || dl.message}`;
+    }
+
+    const curModel = (data.models || []).find((m) => m.id === state.pytorchModel);
+    const curDec = (data.decoders || []).find((d) => d.id === state.pytorchDecoder);
+    const srefOk = Boolean(data.sref_v5?.cached);
+    const missing = [];
+    if (curModel && !curModel.cached) missing.push(`${curModel.id} (~${(curModel.approx_mb / 1024).toFixed(1)}GB)`);
+    if (curDec && !curDec.cached) missing.push(`${curDec.id} (~${curDec.approx_mb}MB)`);
+    if (!srefOk) missing.push(`sref_v5重み (~${data.sref_v5?.approx_mb || 102}MB)`);
+
+    if (missing.length === 0) {
+      textEl.textContent = `✓ キャッシュ済（${state.pytorchModel} / ${state.pytorchDecoder} / sref_v5）`;
+      if (dlBtn) dlBtn.classList.add("hidden");
+    } else {
+      textEl.textContent = `未取得: ${missing.join(" / ")}`;
+      if (dlBtn) {
+        dlBtn.classList.remove("hidden");
+        dlBtn.textContent = curModel && !curModel.cached
+          ? `⬇ ${curModel.id} を取得`
+          : curDec && !curDec.cached
+          ? `⬇ ${curDec.id} を取得`
+          : "⬇ sref_v5 重みを取得";
+      }
+    }
+  }
+
+  function renderSettingsPytorchAssets(data) {
+    const box = $("cfgPytorchAssetList");
+    if (!box || !data) return;
+    const rows = [];
+    (data.models || []).forEach((m) => {
+      rows.push({ kind: "model", id: m.id, label: m.label, approx: `~${(m.approx_mb / 1024).toFixed(1)} GB`, cached: m.cached });
+    });
+    (data.decoders || []).forEach((d) => {
+      rows.push({ kind: "decoder", id: d.id, label: d.label, approx: `~${d.approx_mb} MB`, cached: d.cached });
+    });
+    if (data.sref_v5) {
+      rows.push({ kind: "sref", id: "sref_v5", label: "sref_v5 重み (P2_gmm + P3c + decoder_only)", approx: `~${data.sref_v5.approx_mb} MB`, cached: data.sref_v5.cached });
+    }
+    const dlBusy = data.download?.status === "downloading";
+    box.innerHTML = "";
+    rows.forEach((r) => {
+      const div = document.createElement("div");
+      div.className = "gpu-proc-row";
+      div.innerHTML = `
+        <div>
+          <strong>${r.cached ? "✓" : "⬇"} ${escapeHtml(r.label)}</strong>
+          <span class="hint">· ${escapeHtml(r.approx)}</span>
+        </div>
+      `;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-xs " + (r.cached ? "btn-ghost" : "btn-secondary");
+      if (r.cached) {
+        btn.textContent = "取得済";
+        btn.disabled = true;
+      } else {
+        btn.textContent = dlBusy ? "処理中..." : "ダウンロード";
+        btn.disabled = dlBusy;
+        btn.addEventListener("click", async () => {
+          await apiJson("/api/pytorch/download", {
+            method: "POST",
+            body: JSON.stringify({ kind: r.kind, asset_id: r.kind === "sref" ? null : r.id }),
+          });
+          await refreshPytorchAssets();
+        });
+      }
+      div.appendChild(btn);
+      box.appendChild(div);
+    });
+  }
+
+  async function exportPytorchSref(setAsRef) {
+    showError(null);
+    const srefStr = $("srefFinalInput").value.trim();
+    const srefErr = validateSrefForGenerate(srefStr);
+    if (srefErr) {
+      showError(srefErr);
+      return;
+    }
+    const statusEl = $("pytorchSrefExportStatus");
+    if (statusEl) statusEl.textContent = "sref → (32, 768) .speaker.safetensors を生成中（CPU）...";
+    try {
+      const res = await apiJson("/api/pytorch/sref/export", {
+        method: "POST",
+        body: JSON.stringify({
+          sref: srefStr,
+          prior_mode: state.pytorchSrefPrior,
+          set_as_ref: Boolean(setAsRef),
+        }),
+      });
+      if (setAsRef && res.ref) {
+        await setLoadedReference(res.ref);
+        if (statusEl) statusEl.textContent = `✓ ${res.filename} を参照ファイルにセットしました。`;
+      } else if (res.download_url) {
+        const a = document.createElement("a");
+        a.href = res.download_url;
+        a.download = res.filename || "sref.speaker.safetensors";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        if (statusEl) statusEl.textContent = `✓ ${res.filename} を保存しました（${res.num_tokens}×${res.speaker_dim} float32）。`;
+      }
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `エラー: ${err.message}`;
+      showError(`.speaker.safetensors 出力エラー: ${err.message}`);
+    }
+  }
+
   async function openSettingsModal() {
     const cfg = await apiJson("/api/config");
     state.config = cfg;
     state.monitoredProcessesDraft = [...(cfg.vram_conflict_processes || [])];
     $("cfgAutoUnload").checked = !!cfg.auto_unload_on_switch;
     $("cfgWaitSec").value = cfg.vram_release_wait_sec ?? 0.8;
+    const ptCfg = cfg.v5_pytorch || {};
+    if ($("cfgPytorchModel")) $("cfgPytorchModel").value = ptCfg.model_id || "v5-small";
+    if ($("cfgPytorchDecoder")) $("cfgPytorchDecoder").value = ptCfg.codec_decoder || "fast-24k";
+    if ($("cfgPytorchPrecision")) $("cfgPytorchPrecision").value = ptCfg.model_precision || "bf16";
+    if ($("cfgPytorchSrefPrior")) $("cfgPytorchSrefPrior").value = ptCfg.sref_prior || "p2_gmm_compat";
+    if ($("cfgPytorchLowVram")) $("cfgPytorchLowVram").checked = Boolean(ptCfg.low_vram);
+    if ($("cfgPytorchPeakHeadroom")) $("cfgPytorchPeakHeadroom").value = Number(ptCfg.peak_headroom_db ?? -1.0).toFixed(1);
     const srefCfg = cfg.sref || {};
     $("cfgSrefStripBrackets").checked = srefCfg.strip_outer_brackets !== false;
     $("cfgSrefAutoCleanRef").checked = srefCfg.auto_clean_ref_wav !== false;
@@ -1566,6 +1843,7 @@
     renderMonitoredProcesses();
     $("settingsModal").classList.remove("hidden");
     refreshGpuProcesses();
+    refreshPytorchAssets();
   }
 
   // ---------- Event Wiring ----------
@@ -1578,6 +1856,17 @@
       } else {
         state.engine = "v5-small";
       }
+      const ptCfg = cfg.v5_pytorch || {};
+      state.pytorchModel = ptCfg.model_id || "v5-small";
+      state.pytorchDecoder = ptCfg.codec_decoder || "fast-24k";
+      state.pytorchPrecision = ptCfg.model_precision || "bf16";
+      state.pytorchLowVram = Boolean(ptCfg.low_vram);
+      state.pytorchSrefPrior = ptCfg.sref_prior || "p2_gmm_compat";
+      if ($("pytorchModelSelect")) $("pytorchModelSelect").value = state.pytorchModel;
+      if ($("pytorchDecoderSelect")) $("pytorchDecoderSelect").value = state.pytorchDecoder;
+      if ($("pytorchPrecisionSelect")) $("pytorchPrecisionSelect").value = state.pytorchPrecision;
+      if ($("pytorchLowVram")) $("pytorchLowVram").checked = state.pytorchLowVram;
+      if ($("pytorchSrefPriorSelect")) $("pytorchSrefPriorSelect").value = state.pytorchSrefPrior;
     } catch {
       // keep defaults
     }
@@ -1616,6 +1905,77 @@
     });
 
     bindVoiceChips();
+
+    // PyTorch selector bar controls
+    const ptModelSel = $("pytorchModelSelect");
+    if (ptModelSel) {
+      ptModelSel.addEventListener("change", () => {
+        state.pytorchModel = ptModelSel.value;
+        const meta = PYTORCH_MODEL_META[state.pytorchModel];
+        if (meta && meta.supportsSteps) $("paramSteps").value = String(meta.defaultSteps);
+        syncEngineUi();
+      });
+    }
+    const ptDecSel = $("pytorchDecoderSelect");
+    if (ptDecSel) {
+      ptDecSel.addEventListener("change", () => {
+        state.pytorchDecoder = ptDecSel.value;
+        syncEngineUi();
+      });
+    }
+    const ptPrecSel = $("pytorchPrecisionSelect");
+    if (ptPrecSel) {
+      ptPrecSel.addEventListener("change", () => {
+        state.pytorchPrecision = ptPrecSel.value;
+        $("activeEngineBadge").textContent = engineBadgeLabel(state.engine);
+      });
+    }
+    const ptLowVramCb = $("pytorchLowVram");
+    if (ptLowVramCb) {
+      ptLowVramCb.addEventListener("change", () => {
+        state.pytorchLowVram = Boolean(ptLowVramCb.checked);
+      });
+    }
+    const ptSrefPriorSel = $("pytorchSrefPriorSelect");
+    if (ptSrefPriorSel) {
+      ptSrefPriorSel.addEventListener("change", () => {
+        state.pytorchSrefPrior = ptSrefPriorSel.value;
+      });
+    }
+    const btnPtDl = $("btnPytorchDownloadSelected");
+    if (btnPtDl) {
+      btnPtDl.addEventListener("click", async () => {
+        const data = state.pytorchAssets;
+        const curModel = (data?.models || []).find((m) => m.id === state.pytorchModel);
+        const curDec = (data?.decoders || []).find((d) => d.id === state.pytorchDecoder);
+        let kind = "sref";
+        let asset_id = null;
+        if (curModel && !curModel.cached) {
+          kind = "model";
+          asset_id = curModel.id;
+        } else if (curDec && !curDec.cached) {
+          kind = "decoder";
+          asset_id = curDec.id;
+        }
+        await apiJson("/api/pytorch/download", {
+          method: "POST",
+          body: JSON.stringify({ kind, asset_id }),
+        });
+        await refreshPytorchAssets();
+      });
+    }
+    const btnRefPtAssets = $("btnRefreshPytorchAssets");
+    if (btnRefPtAssets) {
+      btnRefPtAssets.addEventListener("click", refreshPytorchAssets);
+    }
+    const btnExportSref = $("btnExportSrefEmbed");
+    if (btnExportSref) {
+      btnExportSref.addEventListener("click", () => exportPytorchSref(false));
+    }
+    const btnSetSrefRef = $("btnSetSrefAsRef");
+    if (btnSetSrefRef) {
+      btnSetSrefRef.addEventListener("click", () => exportPytorchSref(true));
+    }
 
     // Voice input mode tabs & reference file upload
     document.querySelectorAll("#voiceInputModeTabs .subtab").forEach((btn) => {
@@ -1848,6 +2208,16 @@
               tail_guard_enabled: $("cfgV5SrefTailGuard").checked,
               keep_tail: $("cfgV5SrefKeepTail").checked,
             },
+            v5_pytorch: {
+              model_id: $("cfgPytorchModel")?.value || "v5-small",
+              codec_decoder: $("cfgPytorchDecoder")?.value || "fast-24k",
+              model_precision: $("cfgPytorchPrecision")?.value || "bf16",
+              sref_prior: $("cfgPytorchSrefPrior")?.value || "p2_gmm_compat",
+              low_vram: Boolean($("cfgPytorchLowVram")?.checked),
+              peak_headroom_db: Number.isFinite(parseFloat($("cfgPytorchPeakHeadroom")?.value))
+                ? Math.max(-6.0, Math.min(0.0, parseFloat($("cfgPytorchPeakHeadroom").value)))
+                : -1.0,
+            },
             v5_pdd4_gpu: pddPatch,
             v5_pdd4_cpu: pddPatch,
             v5_pdd2_gpu: pddPatch,
@@ -1855,6 +2225,18 @@
           }),
         });
         state.config = updated;
+        if (updated.v5_pytorch) {
+          state.pytorchModel = updated.v5_pytorch.model_id;
+          state.pytorchDecoder = updated.v5_pytorch.codec_decoder;
+          state.pytorchPrecision = updated.v5_pytorch.model_precision;
+          state.pytorchLowVram = Boolean(updated.v5_pytorch.low_vram);
+          state.pytorchSrefPrior = updated.v5_pytorch.sref_prior;
+          if ($("pytorchModelSelect")) $("pytorchModelSelect").value = state.pytorchModel;
+          if ($("pytorchDecoderSelect")) $("pytorchDecoderSelect").value = state.pytorchDecoder;
+          if ($("pytorchPrecisionSelect")) $("pytorchPrecisionSelect").value = state.pytorchPrecision;
+          if ($("pytorchLowVram")) $("pytorchLowVram").checked = state.pytorchLowVram;
+          if ($("pytorchSrefPriorSelect")) $("pytorchSrefPriorSelect").value = state.pytorchSrefPrior;
+        }
         if ($("paramCodecDecoder") && isPddEngine(state.engine)) {
           $("paramCodecDecoder").value = pddDecoder;
         }

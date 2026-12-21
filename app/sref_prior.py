@@ -12,7 +12,7 @@ import numpy as np
 
 from .config import load_config, resolve_app_path
 
-EngineSrefId = Literal["v4.1-sref", "v5-sref"]
+EngineSrefId = Literal["v4.1-sref", "v5-sref", "v5-pytorch"]
 GenderId = Literal["male", "female", "unknown"]
 
 DEFAULT_GACHA_TEMPERATURE = 1.25
@@ -33,6 +33,7 @@ _F32_MAX = float(np.finfo(np.float32).max)
 MEASURED_BAND_F0_HZ: dict[str, dict[int, float | None]] = {
     "v4.1-sref": {0: 167.9, 1: 207.1, 2: 256.5, 3: 403.5},
     "v5-sref": {0: 167.2, 1: 241.9, 2: 246.4, 3: 336.9},
+    "v5-pytorch": {0: 167.2, 1: 241.9, 2: 246.4, 3: 336.9},
 }
 
 GENDER_BANDS: dict[str, dict[GenderId, tuple[int, ...]]] = {
@@ -42,6 +43,11 @@ GENDER_BANDS: dict[str, dict[GenderId, tuple[int, ...]]] = {
         "unknown": (0, 1, 2, 3),
     },
     "v5-sref": {
+        "male": (0,),
+        "female": (2, 3),
+        "unknown": (0, 1, 2, 3),
+    },
+    "v5-pytorch": {
         "male": (0,),
         "female": (2, 3),
         "unknown": (0, 1, 2, 3),
@@ -534,14 +540,41 @@ def load_sref_prior(gguf_path: Path) -> SrefPrior:
 
 def resolve_gguf_path_for_engine(engine: str) -> Path:
     cfg = load_config()
-    if engine == "v5-sref":
+    if engine in ("v5-sref", "v5-pytorch"):
         return resolve_app_path(cfg.v5_sref.gguf_path)
     if engine == "v4.1-sref":
         return resolve_app_path(cfg.sref.gguf_path)
-    raise ValueError(f"SrefPrior is only supported for v4.1-sref / v5-sref (got {engine!r})")
+    raise ValueError(f"SrefPrior is only supported for v4.1-sref / v5-sref / v5-pytorch (got {engine!r})")
 
 
 def get_sref_prior_for_engine(engine: str) -> SrefPrior:
+    if engine == "v5-pytorch":
+        from .config import SREF_V5_WEIGHTS_DIR
+
+        npz_path = SREF_V5_WEIGHTS_DIR / "P2_gmm.npz"
+        if npz_path.is_file():
+            resolved = npz_path.resolve()
+            st = resolved.stat()
+            key = (str(resolved), st.st_mtime_ns, st.st_size)
+            with _PRIOR_CACHE_LOCK:
+                cached = _PRIOR_CACHE.get(key)
+                if cached is not None:
+                    return cached
+                with np.load(resolved, allow_pickle=False) as d:
+                    nb = int(d["num_bands"])
+                    weights = np.stack([d[f"weights_{b}"] for b in range(nb)], axis=0)
+                    means = np.stack([d[f"means_{b}"] for b in range(nb)], axis=0)
+                    stds = np.stack([d[f"stds_{b}"] for b in range(nb)], axis=0)
+                prior = SrefPrior(
+                    latent_dim=int(means.shape[-1]),
+                    num_bands=nb,
+                    num_components=int(weights.shape[1]),
+                    weights=weights,
+                    means=means,
+                    stds=stds,
+                )
+                _PRIOR_CACHE[key] = prior
+                return prior
     return load_sref_prior(resolve_gguf_path_for_engine(engine))
 
 

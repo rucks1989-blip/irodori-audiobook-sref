@@ -30,6 +30,9 @@
         <button type="button" class="engine-btn active" data-engine="v5-small">
           v5-Small <span class="engine-sub">PyTorch BF16</span>
         </button>
+        <button type="button" class="engine-btn" data-engine="v5-pytorch">
+          PyTorch (CUDA) <span class="engine-sub">選択式モデル</span>
+        </button>
         <button type="button" class="engine-btn" data-engine="v4.1-sref">
           v4.1-Sref <span class="engine-sub">speech.cpp</span>
         </button>
@@ -66,6 +69,45 @@
 
       <div id="engineErrorBanner" class="alert alert-error hidden"></div>
 
+      <!-- PyTorch (CUDA) 選択式エンジン設定バー -->
+      <div id="pytorchSelectorBar" class="card pytorch-selector-bar hidden">
+        <div class="pytorch-bar-grid">
+          <div>
+            <label class="field-label" for="pytorchModelSelect">モデル</label>
+            <select id="pytorchModelSelect">
+              <option value="v5-small">v5-Small (RF / 40step既定)</option>
+              <option value="v5-small-mf">v5-Small-MF (MeanFlow / 4step既定)</option>
+              <option value="v5-pdd-4step">PDD-4step (高速・固定4step)</option>
+              <option value="v5-pdd-2step">PDD-2step (超高速・固定2step)</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="pytorchDecoderSelect">デコーダ</label>
+            <select id="pytorchDecoderSelect">
+              <option value="fast-24k">Fast-Decoder (24kHz・既定)</option>
+              <option value="original-48k">Original (48kHz・高音質)</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="pytorchPrecisionSelect">精度</label>
+            <select id="pytorchPrecisionSelect">
+              <option value="bf16">BF16（既定・RTX 3060推奨）</option>
+              <option value="fp32">FP32</option>
+            </select>
+          </div>
+          <div class="pytorch-lowvram-wrap">
+            <label class="checkbox-label" title="上流 RuntimeKey(low_vram=True) で DiT と Codec を自動オフロードして VRAM 消費を削減します">
+              <input type="checkbox" id="pytorchLowVram" />
+              <span>省VRAM (low_vram)</span>
+            </label>
+          </div>
+        </div>
+        <div id="pytorchAssetRow" class="pytorch-asset-row">
+          <span id="pytorchAssetStatusText" class="hint">キャッシュ状況を確認中...</span>
+          <button type="button" class="btn btn-secondary btn-xs hidden" id="btnPytorchDownloadSelected">⬇ 未取得モデルをダウンロード</button>
+        </div>
+      </div>
+
       <!-- 枠1: Voice（声質枠） -->
       <div class="card">
         <div class="card-header">
@@ -78,6 +120,7 @@
 
         <div class="subtabs voice-mode-tabs" id="voiceInputModeTabs">
           <button type="button" class="subtab active" data-voice-mode="standard" id="tabVoiceStandard">Voice Caption 指定</button>
+          <button type="button" class="subtab hidden" data-voice-mode="sref_direct" id="tabVoiceSrefDirect">Sref 指定（直結）</button>
           <button type="button" class="subtab" data-voice-mode="ref_file" id="tabVoiceRefFile">ファイル参照（ボイスクローン / 話者読込）</button>
         </div>
 
@@ -218,6 +261,24 @@
             <label class="field-label" for="srefFinalInput">送信される sref 指定文字列（直接編集可）</label>
             <input type="text" id="srefFinalInput" value="sref:12345" placeholder="例: sref:256:0.5,4096:0.5?t=0.9" />
             <p class="hint" id="srefCrossEngineNote">※ 同じシード番号でも v4.1-Sref と v5-Sref では別の声になります。</p>
+          </div>
+
+          <div id="pytorchSrefControls" class="pytorch-sref-controls hidden">
+            <div class="pytorch-sref-row">
+              <div class="pytorch-sref-prior-wrap">
+                <label class="field-label" for="pytorchSrefPriorSelect">sref Prior 方式（WAV非経由で (32,768) 直結）</label>
+                <select id="pytorchSrefPriorSelect">
+                  <option value="p2_gmm_compat">speech.cpp互換 P2_gmm (MT19937_64・既定)</option>
+                  <option value="p2_gmm_demo">Demo P2_gmm (NumPy PCG64)</option>
+                  <option value="p3c_flow">P3c Flow (24step Heun ODE)</option>
+                </select>
+              </div>
+              <div class="pytorch-sref-btns">
+                <button type="button" class="btn btn-secondary btn-sm" id="btnExportSrefEmbed" title="現在の sref から WAV 経由なしで .speaker.safetensors を生成してダウンロード">💾 .speaker.safetensors 保存</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btnSetSrefAsRef" title="現在の sref を .speaker.safetensors 化して参照ファイル枠にセット">📌 参照にセット</button>
+              </div>
+            </div>
+            <div id="pytorchSrefExportStatus" class="hint"></div>
           </div>
         </div>
 
@@ -539,6 +600,7 @@
               <option value="v5-pdd2-gpu">v5-pdd2 (GPU)</option>
               <option value="v5-pdd2-cpu">v5-pdd2 (CPU)</option>
               <option value="v5-small">v5-Small</option>
+              <option value="v5-pytorch">PyTorch (CUDA)</option>
             </select>
             <button type="button" class="btn btn-secondary btn-xs" id="btnBatchApplyBulkEngine">エンジン一括変更</button>
           </div>
@@ -546,6 +608,7 @@
             <select id="batchRandomSrefEngine" class="bulk-select" title="ランダムSref割当のエンジン">
               <option value="v4.1-sref">v4.1-Sref</option>
               <option value="v5-sref">v5-Sref</option>
+              <option value="v5-pytorch">PyTorch (CUDA)</option>
             </select>
             <label class="bulk-temp-label" title="ガチャ・一括割当の温度 ?t=（1.00 は ?t= なし、既定 1.25）">
               <span>温度 ?t=</span>
@@ -663,15 +726,52 @@
             <span>選択範囲・選択キャラを上書き再生成する</span>
           </label>
           <details class="advanced-box">
-            <summary>詳細設定（v5-pdd4 / v5-pdd2 デコーダー切替）</summary>
+            <summary>詳細設定（v5-pdd4/2 デコーダー・PyTorch (CUDA) 既定値）</summary>
             <div class="advanced-grid">
               <div>
-                <label class="field-label" for="batchPddCodecDecoder">codec_decoder（試聴・本編共通）</label>
+                <label class="field-label" for="batchPddCodecDecoder">speech.cpp PDD codec_decoder</label>
                 <select id="batchPddCodecDecoder">
                   <option value="w384-48k">w384-48k（爆速・既定）</option>
                   <option value="w768-48k">w768-48k（高品質・中速）</option>
                   <option value="original">original（標準デコーダ）</option>
                 </select>
+              </div>
+              <div>
+                <label class="field-label" for="batchPytorchModel">PyTorch 既定モデル</label>
+                <select id="batchPytorchModel">
+                  <option value="v5-small">v5-Small (RF / 40step)</option>
+                  <option value="v5-small-mf">v5-Small-MF (4step)</option>
+                  <option value="v5-pdd-4step">PDD-4step</option>
+                  <option value="v5-pdd-2step">PDD-2step</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="batchPytorchDecoder">PyTorch 既定デコーダ</label>
+                <select id="batchPytorchDecoder">
+                  <option value="fast-24k">Fast-Decoder (24kHz)</option>
+                  <option value="original-48k">Original (48kHz)</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="batchPytorchPrecision">PyTorch 精度</label>
+                <select id="batchPytorchPrecision">
+                  <option value="bf16">BF16（既定）</option>
+                  <option value="fp32">FP32</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="batchPytorchSrefPrior">PyTorch sref Prior</label>
+                <select id="batchPytorchSrefPrior">
+                  <option value="p2_gmm_compat">speech.cpp互換 P2_gmm</option>
+                  <option value="p2_gmm_demo">Demo P2_gmm</option>
+                  <option value="p3c_flow">P3c Flow</option>
+                </select>
+              </div>
+              <div style="align-self:end; padding-bottom:6px;">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="batchPytorchLowVram" />
+                  <span>PyTorch 省VRAM (low_vram)</span>
+                </label>
               </div>
             </div>
           </details>
@@ -924,6 +1024,66 @@
             <input type="checkbox" id="cfgV5SrefKeepTail" />
             <span>【詳細・既定OFF】TailCut 無効化（keep_tail=true）</span>
           </label>
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <h4>PyTorch (CUDA) 選択式エンジン設定＆モデル管理</h4>
+        <div class="stack-form">
+          <div class="inline-grid">
+            <div>
+              <label class="field-label" for="cfgPytorchModel">既定モデル</label>
+              <select id="cfgPytorchModel">
+                <option value="v5-small">v5-Small (RF / 40step)</option>
+                <option value="v5-small-mf">v5-Small-MF (4step)</option>
+                <option value="v5-pdd-4step">PDD-4step</option>
+                <option value="v5-pdd-2step">PDD-2step</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="cfgPytorchDecoder">既定デコーダ</label>
+              <select id="cfgPytorchDecoder">
+                <option value="fast-24k">Fast-Decoder (24kHz・既定)</option>
+                <option value="original-48k">Original (48kHz・高音質)</option>
+              </select>
+            </div>
+          </div>
+          <div class="inline-grid">
+            <div>
+              <label class="field-label" for="cfgPytorchPrecision">既定精度</label>
+              <select id="cfgPytorchPrecision">
+                <option value="bf16">BF16（RTX 3060推奨）</option>
+                <option value="fp32">FP32</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="cfgPytorchSrefPrior">既定 sref Prior</label>
+              <select id="cfgPytorchSrefPrior">
+                <option value="p2_gmm_compat">speech.cpp互換 P2_gmm (MT19937_64)</option>
+                <option value="p2_gmm_demo">Demo P2_gmm (NumPy PCG64)</option>
+                <option value="p3c_flow">P3c Flow (24step Heun ODE)</option>
+              </select>
+            </div>
+          </div>
+          <div class="inline-grid">
+            <div>
+              <label class="field-label" for="cfgPytorchPeakHeadroom">ピーク保護上限（dBFS / -1.0 既定）</label>
+              <input type="number" id="cfgPytorchPeakHeadroom" min="-6.0" max="0.0" step="0.5" value="-1.0" />
+            </div>
+            <div style="align-self:end; padding-bottom:6px;">
+              <label class="checkbox-label">
+                <input type="checkbox" id="cfgPytorchLowVram" />
+                <span>省VRAMオフロード (low_vram) を既定で有効にする</span>
+              </label>
+            </div>
+          </div>
+          <div class="section-row">
+            <span class="label-inline">ローカルモデル・重みキャッシュ状況（<code>models/hf_cache</code> / <code>models/sref_v5</code>）</span>
+            <button type="button" class="btn btn-ghost btn-xs" id="btnRefreshPytorchAssets">↻ 更新</button>
+          </div>
+          <div id="cfgPytorchAssetList" class="gpu-proc-table">
+            <span class="hint">取得中...</span>
+          </div>
         </div>
       </div>
 

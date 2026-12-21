@@ -199,7 +199,7 @@ def browse_file_dialog(
     title: str | None = None,
 ) -> dict[str, Any]:
     init_dir = _resolve_initial_file_dir(initial_path, project_dir)
-    if engine == "v5-small":
+    if engine in ("v5-small", "v5-pytorch"):
         filetypes = [
             ["参照音声 / 話者ファイル", "*.wav *.safetensors"],
             ["WAV ファイル", "*.wav"],

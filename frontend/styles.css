@@ -1840,3 +1840,61 @@ textarea:focus {
   gap: 8px;
 }
 
+/* PyTorch (CUDA) selectable engine UI */
+.pytorch-selector-bar {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-color: #bfdbfe;
+  background: #f8fbff;
+}
+
+.pytorch-bar-grid {
+  display: grid;
+  grid-template-columns: minmax(180px, 1.4fr) minmax(170px, 1.2fr) minmax(140px, 1fr) auto;
+  gap: 10px;
+  align-items: end;
+}
+
+.pytorch-lowvram-wrap {
+  padding-bottom: 6px;
+  white-space: nowrap;
+}
+
+.pytorch-asset-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.pytorch-sref-controls {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pytorch-sref-row {
+  display: flex;
+  align-items: end;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.pytorch-sref-prior-wrap {
+  flex: 1;
+  min-width: 240px;
+}
+
+.pytorch-sref-btns {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+

@@ -12,11 +12,13 @@ CONFIG_PATH = ROOT_DIR / "config.json"
 MODELS_DIR = ROOT_DIR / "models"
 HF_CACHE_DIR = MODELS_DIR / "hf_cache"
 GGUF_DIR = MODELS_DIR / "gguf"
+SREF_V5_WEIGHTS_DIR = MODELS_DIR / "sref_v5"
 BIN_DIR = ROOT_DIR / "bin"
 SPEECH_V019_BIN = BIN_DIR / "speech-v0.19.0" / "speech.exe"
 TEMP_DIR = ROOT_DIR / "temp"
 TEMP_REFS_DIR = TEMP_DIR / "_refs"
 TEMP_VOICE_CACHE_DIR = TEMP_DIR / "_voice_cache"
+TEMP_SREF_EXPORTS_DIR = TEMP_DIR / "_sref_exports"
 LIBRARY_DIR = ROOT_DIR / "library"
 LIBRARY_REFS_DIR = LIBRARY_DIR / "_refs"
 FRONTEND_DIR = ROOT_DIR / "frontend"
@@ -28,6 +30,29 @@ def resolve_app_path(raw: str | Path) -> Path:
     if p.is_absolute():
         return p.resolve()
     return (ROOT_DIR / p).resolve()
+
+
+PyTorchModelId = Literal["v5-small", "v5-small-mf", "v5-pdd-4step", "v5-pdd-2step"]
+PyTorchDecoderId = Literal["fast-24k", "original-48k"]
+PyTorchPrecision = Literal["bf16", "fp32"]
+PyTorchSrefPriorId = Literal["p2_gmm_compat", "p2_gmm_demo", "p3c_flow"]
+
+
+class PyTorchConfig(BaseModel):
+    model_id: PyTorchModelId = "v5-small"
+    codec_decoder: PyTorchDecoderId = "fast-24k"
+    model_device: str = "cuda"
+    model_precision: PyTorchPrecision = "bf16"
+    codec_device: str = "cuda"
+    codec_precision: str = "fp32"
+    low_vram: bool = False
+    pin_memory: bool = True
+    sref_prior: PyTorchSrefPriorId = "p2_gmm_compat"
+    server_host: str = "127.0.0.1"
+    server_port: int = 18090
+    peak_headroom_db: float = -1.0
+    strip_outer_brackets: bool = True
+    default_duration_scale: float = 1.0
 
 
 class V5Config(BaseModel):
@@ -194,6 +219,7 @@ class AppConfig(BaseModel):
     vram_release_wait_sec: float = 0.8
     recent_projects: list[str] = Field(default_factory=list)
     v5: V5Config = Field(default_factory=V5Config)
+    v5_pytorch: PyTorchConfig = Field(default_factory=PyTorchConfig)
     sref: SrefConfig = Field(default_factory=SrefConfig)
     v5_sref: V5SrefConfig = Field(default_factory=V5SrefConfig)
     v5_pdd4_gpu: V5PddConfig = Field(default_factory=_default_v5_pdd4_gpu)
@@ -205,7 +231,19 @@ class AppConfig(BaseModel):
 def ensure_runtime_dirs() -> None:
     os.environ["HF_HOME"] = str(HF_CACHE_DIR)
     os.environ["HUGGINGFACE_HUB_CACHE"] = str(HF_CACHE_DIR / "hub")
-    for d in (MODELS_DIR, HF_CACHE_DIR, GGUF_DIR, BIN_DIR, TEMP_DIR, TEMP_REFS_DIR, TEMP_VOICE_CACHE_DIR, LIBRARY_DIR, LIBRARY_REFS_DIR):
+    for d in (
+        MODELS_DIR,
+        HF_CACHE_DIR,
+        GGUF_DIR,
+        SREF_V5_WEIGHTS_DIR,
+        BIN_DIR,
+        TEMP_DIR,
+        TEMP_REFS_DIR,
+        TEMP_VOICE_CACHE_DIR,
+        TEMP_SREF_EXPORTS_DIR,
+        LIBRARY_DIR,
+        LIBRARY_REFS_DIR,
+    ):
         d.mkdir(parents=True, exist_ok=True)
     for gender in ("male", "female", "other"):
         (LIBRARY_DIR / gender).mkdir(parents=True, exist_ok=True)
@@ -232,7 +270,7 @@ def update_config(patch: dict[str, Any]) -> AppConfig:
     current = load_config().model_dump(mode="json")
     for key, val in patch.items():
         if (
-            key in ("v5", "sref", "v5_sref", "v5_pdd4_gpu", "v5_pdd4_cpu", "v5_pdd2_gpu", "v5_pdd2_cpu")
+            key in ("v5", "v5_pytorch", "sref", "v5_sref", "v5_pdd4_gpu", "v5_pdd4_cpu", "v5_pdd2_gpu", "v5_pdd2_cpu")
             and isinstance(val, dict)
             and isinstance(current.get(key), dict)
         ):
