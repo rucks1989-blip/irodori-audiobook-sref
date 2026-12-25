@@ -80,6 +80,8 @@ from .sref_prior import (
     MEASURED_BAND_F0_HZ,
     MIN_GACHA_TEMPERATURE,
     clamp_gacha_temperature,
+    inspect_sref_latent,
+    pick_band_sref_seed,
     pick_diverse_contrast_sref,
     pick_diverse_sref,
     pick_diverse_srefs_bulk,
@@ -147,8 +149,24 @@ class LibraryCreateBody(BaseModel):
     favorite: bool = False
     memo: str = ""
     save_as_wav_ref: bool = False
+    save_as_speaker_embed: bool = False
+    embed_prior_mode: Literal["p2_gmm_compat", "p2_gmm_demo", "p3c_flow"] = "p2_gmm_compat"
+    clear_style_caption: bool = False
+    voice_make_state: dict[str, Any] | None = None
     source_character_id: str | None = None
     source_character_name: str | None = None
+
+
+class SrefInspectBody(BaseModel):
+    sref: str
+    engine: Literal["v4.1-sref", "v5-sref", "v5-pytorch"] = "v5-sref"
+
+
+class SrefPickSeedBody(BaseModel):
+    engine: Literal["v4.1-sref", "v5-sref", "v5-pytorch"] = "v5-sref"
+    band: int | None = None
+    temperature: float = 1.0
+    exclude_seeds: list[int] = Field(default_factory=list)
 
 
 class LibraryUpdateBody(BaseModel):
@@ -681,6 +699,10 @@ def api_save_library(body: LibraryCreateBody) -> dict[str, Any]:
             favorite=body.favorite,
             memo=body.memo,
             save_as_wav_ref=body.save_as_wav_ref,
+            save_as_speaker_embed=body.save_as_speaker_embed,
+            embed_prior_mode=body.embed_prior_mode,
+            clear_style_caption=body.clear_style_caption,
+            voice_make_state=body.voice_make_state,
             source_character_id=body.source_character_id,
             source_character_name=body.source_character_name,
         )
@@ -974,6 +996,35 @@ def api_batch_sref_gacha_one(body: BatchSrefGachaOneBody) -> dict[str, Any]:
             temperature=body.temperature,
             existing_srefs=body.existing_srefs,
             exclude_srefs=body.exclude_srefs,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/sref/inspect")
+def api_sref_inspect(body: SrefInspectBody) -> dict[str, Any]:
+    try:
+        return inspect_sref_latent(body.sref, engine=body.engine)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/sref/pick-seed")
+def api_sref_pick_seed(body: SrefPickSeedBody) -> dict[str, Any]:
+    try:
+        return pick_band_sref_seed(
+            engine=body.engine,
+            band=body.band,
+            temperature=body.temperature,
+            exclude_seeds=body.exclude_seeds,
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

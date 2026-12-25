@@ -846,3 +846,117 @@ def pick_diverse_srefs_bulk(
         }
 
     return assignments
+
+
+def inspect_sref_latent(
+    sref_str: str,
+    *,
+    engine: str = "v5-sref",
+) -> dict[str, Any]:
+    """Inspect a parsed sref spec's 64D latent norm, band proximity, and F0 axis projection."""
+    norm = normalize_sref_str(sref_str)
+    if not norm:
+        raise ValueError("sref 文字列が空です。")
+    spec = parse_sref_spec(norm)
+    prior = get_sref_prior_for_engine(engine)
+    u = prior.sample_spec(norm).astype(np.float64)
+
+    latent_norm = round(float(np.linalg.norm(u)), 4)
+    if latent_norm <= 4.8:
+        norm_status = "ok"
+    elif latent_norm <= 6.0:
+        norm_status = "strong"
+    else:
+        norm_status = "high"
+
+    centroids = np.stack(
+        [
+            np.sum(prior.weights[b, :, None].astype(np.float64) * prior.means[b].astype(np.float64), axis=0)
+            for b in range(prior.num_bands)
+        ],
+        axis=0,
+    )
+    dists = np.linalg.norm(centroids - u[None, :], axis=1)
+    nearest_band = int(np.argmin(dists))
+
+    if prior.num_bands >= 2:
+        axis = centroids[-1] - centroids[0]
+        denom = float(np.dot(axis, axis))
+        f0_proj = round(float(np.dot(u - centroids[0], axis) / denom), 3) if denom > 1e-12 else 0.0
+    else:
+        f0_proj = 0.0
+
+    base_seed = int(spec.seed_weights[0][0])
+    base_band = predict_band(base_seed, prior.num_bands)
+    f0_map = MEASURED_BAND_F0_HZ.get(engine, {})
+
+    return {
+        "engine": engine,
+        "sref": norm,
+        "seed_count": len(spec.seed_weights),
+        "temperature": round(float(spec.temperature), 4),
+        "base_seed": base_seed,
+        "base_band": base_band,
+        "base_band_f0_hz": f0_map.get(base_band),
+        "nearest_band": nearest_band,
+        "nearest_band_f0_hz": f0_map.get(nearest_band),
+        "f0_projection": f0_proj,
+        "latent_norm": latent_norm,
+        "norm_status": norm_status,
+    }
+
+
+def pick_band_sref_seed(
+    *,
+    engine: str = "v5-sref",
+    band: int | None = None,
+    temperature: float = 1.0,
+    exclude_seeds: Sequence[int] = (),
+    candidate_pool: int = 256,
+    rng_seed: int | None = None,
+) -> dict[str, Any]:
+    """Pick a random sref seed within an explicit F0 band (0..num_bands-1) or all bands."""
+    prior = get_sref_prior_for_engine(engine)
+    if band is not None:
+        band_int = int(band)
+        if band_int < 0 or band_int >= prior.num_bands:
+            raise ValueError(f"band は 0..{prior.num_bands - 1} の範囲で指定してください（指定値: {band}）。")
+        allowed_bands: tuple[int, ...] = (band_int,)
+    else:
+        allowed_bands = tuple(range(prior.num_bands))
+
+    try:
+        temp_raw = float(temperature)
+    except (TypeError, ValueError):
+        temp_raw = 1.0
+    if not math.isfinite(temp_raw):
+        temp_raw = 1.0
+    temp = round(max(0.2, min(1.6, temp_raw)), 2)
+
+    valid_excludes = [int(s) for s in exclude_seeds if int(s) >= 0]
+    banned_seeds = set(valid_excludes)
+    rng = np.random.default_rng(rng_seed)
+
+    candidates = _gather_band_candidates(
+        allowed_bands=allowed_bands,
+        num_bands=prior.num_bands,
+        banned_seeds=banned_seeds,
+        pool_size=max(32, int(candidate_pool)),
+        rng=rng,
+    )
+    if valid_excludes:
+        ref_U = np.stack([prior.sample_u(s, temp) for s in valid_excludes[-32:]], axis=0)
+    else:
+        ref_U = np.zeros((0, prior.latent_dim), dtype=np.float32)
+
+    seed, _, chosen_band, min_dist = _select_farthest_candidate(prior, candidates, ref_U, temp, rng)
+    f0_map = MEASURED_BAND_F0_HZ.get(engine, {})
+    return {
+        "engine": engine,
+        "seed": seed,
+        "band": chosen_band,
+        "band_f0_hz": f0_map.get(chosen_band),
+        "temperature": temp,
+        "sref": format_sref(seed, temp),
+        "min_distance": min_dist,
+    }

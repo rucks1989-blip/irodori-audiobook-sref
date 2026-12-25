@@ -155,6 +155,64 @@
     return Math.floor(Math.random() * 1000000) + 1;
   }
 
+  async function copyTextWithFeedback(text, btnEl, opts = {}) {
+    const raw = String(text ?? "");
+    if (!raw) return false;
+    let copied = false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(raw);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied) {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = raw;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        ta.style.left = "-9999px";
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand("copy");
+        ta.remove();
+        window.getSelection?.()?.removeAllRanges?.();
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied && btnEl) {
+      if (!btnEl.dataset.origLabel) {
+        btnEl.dataset.origLabel = btnEl.textContent;
+      }
+      if (btnEl._copyTimer) {
+        clearTimeout(btnEl._copyTimer);
+      }
+      btnEl.classList.add("is-copied");
+      btnEl.textContent = opts.copiedLabel || "✓ コピー済";
+      btnEl._copyTimer = setTimeout(() => {
+        btnEl.textContent = btnEl.dataset.origLabel || "📋 コピー";
+        btnEl.classList.remove("is-copied");
+        btnEl._copyTimer = null;
+      }, 1500);
+    } else if (!copied) {
+      prompt("テキストをコピーしてください:", raw);
+    }
+    return copied;
+  }
+
+  async function openStudioWithReference(refData) {
+    if (!refData) return;
+    await setLoadedReference(refData);
+    if (typeof window.KoeSeedSwitchMainTab === "function") {
+      window.KoeSeedSwitchMainTab("studio");
+    }
+    $("refFileVoicePanel")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
   // ---------- Gender & Engine Tabs ----------
   function syncGenderUi() {
     document.querySelectorAll("#genderTabs .tab-btn").forEach((btn) => {
@@ -1359,6 +1417,8 @@
         item.gender === "male" ? "tag-male" : item.gender === "female" ? "tag-female" : "";
       const voiceSummary = item.saved_as_wav_ref
         ? `保存WAV参照${item.source_sref ? ` (元: ${item.source_sref})` : ""}`
+        : item.saved_as_speaker_embed
+        ? `Embed保存 (${item.ref_filename || "-"})${item.source_sref ? ` (元: ${item.source_sref})` : ""}`
         : item.ref_kind === "wav"
         ? `参照WAV: ${item.ref_filename || "-"}`
         : item.ref_kind === "speaker_embed"
@@ -1379,6 +1439,9 @@
       const styleSummary = item.style_caption ? ` | Style: ${item.style_caption}` : "";
       const srefEntries =
         isSrefEngine(item.engine) && item.sref ? extractSeedsFromSref(item.sref) : [];
+      const canOpenVoiceMake =
+        item.engine === "v5-sref" &&
+        Boolean(item.voice_make_state || item.sref || item.source_sref);
 
       card.innerHTML = `
         <div class="lib-card-top">
@@ -1388,6 +1451,7 @@
               <span class="tag-badge ${genderClass}">${genderLabel}</span>
               <span class="tag-badge tag-engine">${escapeHtml(item.engine)}</span>
               ${showRefBadge ? `<span class="tag-badge">${refKindBadge}</span>` : ""}
+              ${item.voice_make_state ? `<span class="tag-badge tag-vm">🎛 声メイク可</span>` : ""}
               <span class="tag-badge">${item.duration_sec}s / ${item.sample_rate}Hz</span>
             </div>
           </div>
@@ -1399,6 +1463,7 @@
         <div class="lib-actions">
           <button type="button" class="btn btn-secondary btn-xs btn-use-as-ref">🎙 参照にセット</button>
           ${item.ref_kind === "speaker_embed" && !item.saved_as_wav_ref ? `<button type="button" class="btn btn-secondary btn-xs btn-use-embed-ref" title="現在のエンジン（PDD4/PDD2含む）を維持したまま原本 .speaker.safetensors を参照にセット">🧬 Embedを参照にセット</button>` : ""}
+          ${canOpenVoiceMake ? `<button type="button" class="btn btn-secondary btn-xs btn-open-voicemake" title="声メイクタブに読み込んで微調整">🎛 声メイク</button>` : ""}
           <button type="button" class="btn btn-secondary btn-xs btn-apply">設定を再現</button>
           ${srefEntries.length > 0 ? `<button type="button" class="btn btn-ghost btn-xs btn-lib-blend">＋ブレンドに追加</button>` : ""}
           <button type="button" class="btn btn-ghost btn-xs btn-copy-path">WAVパスコピー</button>
@@ -1430,6 +1495,13 @@
           } catch (err) {
             showError(`Embedの復元に失敗しました: ${err.message}`);
           }
+        });
+      }
+
+      const openVmBtn = card.querySelector(".btn-open-voicemake");
+      if (openVmBtn) {
+        openVmBtn.addEventListener("click", () => {
+          window.KoeSeedVoiceMake?.loadFromLibraryItem(item, { switchTab: true });
         });
       }
 
@@ -2048,6 +2120,12 @@
     });
 
     // Text presets & v5 tags
+    const studioCopyBtn = $("btnStudioCopyText");
+    if (studioCopyBtn) {
+      studioCopyBtn.addEventListener("click", () => {
+        copyTextWithFeedback($("ttsTextInput").value, studioCopyBtn);
+      });
+    }
     document.querySelectorAll(".preset-text-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         $("ttsTextInput").value = btn.dataset.text;
@@ -2276,6 +2354,8 @@
     apiJson,
     escapeHtml,
     randomIntSeed,
+    copyTextWithFeedback,
+    openStudioWithReference,
     ensureVramReadyBeforeInference,
     refreshStatus,
     loadLibrary,

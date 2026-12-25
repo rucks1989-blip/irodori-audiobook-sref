@@ -15,6 +15,7 @@
       </div>
       <nav class="main-tabs" id="mainModeTabs" aria-label="メイン機能切替">
         <button type="button" class="main-tab-btn active" data-main-tab="studio">声づくりスタジオ</button>
+        <button type="button" class="main-tab-btn" data-main-tab="voice_make">🎛 声メイク (v5-Sref)</button>
         <button type="button" class="main-tab-btn" data-main-tab="batch">バッチ生成（オーディオブック）</button>
       </nav>
       <nav class="gender-tabs" id="genderTabs" aria-label="性別・表示切替">
@@ -355,6 +356,7 @@
             <h3>3. テストセリフ＆音声生成</h3>
             <p class="hint">リファレンスWAV作成に使いやすい8〜12秒標準文や短文を選べます。</p>
           </div>
+          <button type="button" class="btn btn-ghost btn-xs" id="btnStudioCopyText" title="テストセリフをクリップボードにコピー">📋 コピー</button>
         </div>
 
         <div class="preset-text-row" id="textPresets">
@@ -493,6 +495,420 @@
       </div>
 
       <div id="libraryList" class="library-list"></div>
+    </section>
+  </main>
+
+  <!-- 🎛 声メイク（v5-Sref 専用）ワークスペース -->
+  <main class="voicemake-workspace hidden" id="voiceMakeWorkspace">
+    <div id="vmErrorBanner" class="alert alert-error hidden vm-span-all"></div>
+    <div id="vmInfoBanner" class="alert alert-info hidden vm-span-all"></div>
+
+    <!-- 左ペイン：ベース＆メーター調整 -->
+    <section class="pane">
+      <div class="pane-header">
+        <h2>🎛 声メイク</h2>
+        <span class="badge">v5-Sref 専用 (speech.cpp / P2_gmm 64D)</span>
+      </div>
+
+      <!-- 1. ベース声設定 -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3>1. ベース声（土台 sref）</h3>
+            <p class="hint">土台のシードを数値指定または F0 バンド別ランダム抽選で選べます。</p>
+          </div>
+          <span class="pill-tag" id="vmBaseBandBadge">ベース: 計算中...</span>
+        </div>
+
+        <div class="vm-base-row">
+          <div class="vm-base-seed-wrap">
+            <label class="field-label" for="vmBaseSeedInput">ベースシード（整数）</label>
+            <div class="input-with-btn">
+              <input type="number" id="vmBaseSeedInput" value="12345" min="0" step="1" />
+              <button type="button" class="btn btn-ghost btn-sm" id="btnVmBaseUndo" disabled title="直前のベース・スライダー状態へ戻す">↩ 戻す</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="vm-band-roll-row">
+          <span class="label-inline">帯域指定ランダム:</span>
+          <button type="button" class="btn btn-secondary btn-xs" id="btnVmRollBand0" title="男性・低音寄り（目安 ~167Hz）">🎲 男性低音 Band0</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="btnVmRollBand1" title="中性・やや低め（目安 ~242Hz）">🎲 中性・低め Band1</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="btnVmRollBand2" title="女性・少年寄り（目安 ~246Hz）">🎲 女性・少年 Band2</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="btnVmRollBand3" title="高音少女寄り（目安 ~337Hz）">🎲 高音少女 Band3</button>
+          <button type="button" class="btn btn-ghost btn-xs" id="btnVmRollBandAll" title="全帯域からランダム抽選">🎲 全帯域</button>
+        </div>
+
+        <div class="vm-import-box">
+          <div class="vm-import-row">
+            <label class="field-label" for="vmLibrarySelect">声ライブラリから読込（声メイク保存項目はスライダー位置ごと復元）</label>
+            <div class="input-with-btn">
+              <select id="vmLibrarySelect">
+                <option value="">-- v5-Sref 項目を選択 --</option>
+              </select>
+              <button type="button" class="btn btn-secondary btn-sm" id="btnVmLoadLibrary">読込</button>
+            </div>
+          </div>
+          <div class="vm-import-row">
+            <label class="field-label" for="vmImportSrefInput">任意の sref: 文字列からベース読込</label>
+            <div class="input-with-btn">
+              <input type="text" id="vmImportSrefInput" placeholder="例: sref:1684505?t=1.25" />
+              <button type="button" class="btn btn-ghost btn-sm" id="btnVmImportSref">反映</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 2. 声質メイク（6軸スライダー＋温度） -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3>2. 声質メイク（6軸アンカー差分ブレンド）</h3>
+            <p class="hint">各軸は正負アンカーペア <code>(pos: +δ, neg: -δ)</code> で重み合計を常に 1.00 に保ったまま合成されます。</p>
+          </div>
+          <div class="vm-card-header-actions">
+            <span class="pill-tag vm-norm-ok" id="vmLatentStatusBadge">||u|| = -</span>
+            <button type="button" class="btn btn-ghost btn-xs" id="btnVmResetSliders">すべて 0 にリセット</button>
+          </div>
+        </div>
+
+        <div class="vm-axes-list">
+          <div class="vm-axis-row">
+            <div class="vm-axis-head">
+              <span class="vm-axis-name">性別感</span>
+              <span class="vm-axis-val" id="vmValGender">0</span>
+              <button type="button" class="btn btn-ghost btn-xs vm-axis-reset" id="btnVmResetGender" title="0 に戻す">0</button>
+            </div>
+            <div class="vm-axis-control">
+              <span class="vm-pole vm-pole-left">男性的</span>
+              <input type="range" class="vm-slider" id="vmSliderGender" min="-100" max="100" step="1" value="0" />
+              <span class="vm-pole vm-pole-right">女性的</span>
+            </div>
+          </div>
+
+          <div class="vm-axis-row">
+            <div class="vm-axis-head">
+              <span class="vm-axis-name">声の高さ</span>
+              <span class="vm-axis-val" id="vmValPitch">0</span>
+              <button type="button" class="btn btn-ghost btn-xs vm-axis-reset" id="btnVmResetPitch" title="0 に戻す">0</button>
+            </div>
+            <div class="vm-axis-control">
+              <span class="vm-pole vm-pole-left">低い</span>
+              <input type="range" class="vm-slider" id="vmSliderPitch" min="-100" max="100" step="1" value="0" />
+              <span class="vm-pole vm-pole-right">高い</span>
+            </div>
+          </div>
+
+          <div class="vm-axis-row">
+            <div class="vm-axis-head">
+              <span class="vm-axis-name">年齢感</span>
+              <span class="vm-axis-val" id="vmValAge">0</span>
+              <button type="button" class="btn btn-ghost btn-xs vm-axis-reset" id="btnVmResetAge" title="0 に戻す">0</button>
+            </div>
+            <div class="vm-axis-control">
+              <span class="vm-pole vm-pole-left">幼い・若い</span>
+              <input type="range" class="vm-slider" id="vmSliderAge" min="-100" max="100" step="1" value="0" />
+              <span class="vm-pole vm-pole-right">大人・年配</span>
+            </div>
+          </div>
+
+          <div class="vm-axis-row">
+            <div class="vm-axis-head">
+              <span class="vm-axis-name">太さ</span>
+              <span class="vm-axis-val" id="vmValThickness">0</span>
+              <button type="button" class="btn btn-ghost btn-xs vm-axis-reset" id="btnVmResetThickness" title="0 に戻す">0</button>
+            </div>
+            <div class="vm-axis-control">
+              <span class="vm-pole vm-pole-left">細い・軽やか</span>
+              <input type="range" class="vm-slider" id="vmSliderThickness" min="-100" max="100" step="1" value="0" />
+              <span class="vm-pole vm-pole-right">太い・重厚</span>
+            </div>
+          </div>
+
+          <div class="vm-axis-row">
+            <div class="vm-axis-head">
+              <span class="vm-axis-name">クリア / ハスキー</span>
+              <span class="vm-axis-val" id="vmValHusky">0</span>
+              <button type="button" class="btn btn-ghost btn-xs vm-axis-reset" id="btnVmResetHusky" title="0 に戻す">0</button>
+            </div>
+            <div class="vm-axis-control">
+              <span class="vm-pole vm-pole-left">クリア・凛</span>
+              <input type="range" class="vm-slider" id="vmSliderHusky" min="-100" max="100" step="1" value="0" />
+              <span class="vm-pole vm-pole-right">ハスキー・艶</span>
+            </div>
+          </div>
+
+          <div class="vm-axis-row">
+            <div class="vm-axis-head">
+              <span class="vm-axis-name">明るさ</span>
+              <span class="vm-axis-val" id="vmValBrightness">0</span>
+              <button type="button" class="btn btn-ghost btn-xs vm-axis-reset" id="btnVmResetBrightness" title="0 に戻す">0</button>
+            </div>
+            <div class="vm-axis-control">
+              <span class="vm-pole vm-pole-left">落ち着き・暗め</span>
+              <input type="range" class="vm-slider" id="vmSliderBrightness" min="-100" max="100" step="1" value="0" />
+              <span class="vm-pole vm-pole-right">明るい・華やか</span>
+            </div>
+          </div>
+
+          <div class="vm-axis-row vm-axis-temp">
+            <div class="vm-axis-head">
+              <span class="vm-axis-name">温度 (?t=)</span>
+              <span class="vm-axis-val" id="vmValTemp">1.00</span>
+              <button type="button" class="btn btn-ghost btn-xs vm-axis-reset" id="btnVmResetTemp" title="1.00 に戻す">1.0</button>
+            </div>
+            <div class="vm-axis-control">
+              <span class="vm-pole vm-pole-left">安定 0.40</span>
+              <input type="range" id="vmSliderTemp" min="0.40" max="1.50" step="0.05" value="1.00" />
+              <span class="vm-pole vm-pole-right">個性 1.50</span>
+            </div>
+          </div>
+        </div>
+
+        <details class="advanced-box" id="vmAnchorDetails">
+          <summary>🔧 アンカーシード設定（上級者向け・ライブラリから差し替え可）</summary>
+          <p class="hint" style="margin-top:6px;">各軸の +側 / -側 アンカーシードと最大効き幅をカスタマイズできます（ブラウザの localStorage に保存）。</p>
+          <div id="vmAnchorConfigRows" class="vm-anchor-config-rows"></div>
+          <div style="margin-top:8px;display:flex;justify-content:flex-end;">
+            <button type="button" class="btn btn-ghost btn-xs" id="btnVmResetAnchors">初期プリセットアンカーに戻す</button>
+          </div>
+        </details>
+      </div>
+
+      <!-- 3. 話し方・演技・推論オプション（初期OFF） -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3>3. 話し方・演技（Style Caption / 初期OFF）</h3>
+            <p class="hint"><code>.speaker.safetensors</code> に変換されるのは声質（<code>sref:</code>）のみです。OFF または空欄なら試聴・ライブラリ保存ともに <code>style_caption</code> を入れません。</p>
+          </div>
+          <span class="pill-tag" id="vmStyleStateBadge">OFF（声質のみ）</span>
+        </div>
+
+        <label class="checkbox-label">
+          <input type="checkbox" id="vmStyleEnable" />
+          <span>話し方・演技指定（Style Caption）を有効にする</span>
+        </label>
+
+        <div id="vmStyleControlsWrap" class="vm-style-controls is-disabled">
+          <div class="vm-axes-list">
+            <div class="vm-axis-row">
+              <div class="vm-axis-head">
+                <span class="vm-axis-name">抑揚・テンション</span>
+                <span class="vm-axis-val" id="vmStyleEnergyVal">0</span>
+              </div>
+              <div class="vm-axis-control">
+                <span class="vm-pole vm-pole-left">抑えた・淡々</span>
+                <input type="range" class="vm-slider" id="vmStyleEnergySlider" min="-100" max="100" step="10" value="0" disabled />
+                <span class="vm-pole vm-pole-right">明るく感情豊か</span>
+              </div>
+            </div>
+            <div class="vm-axis-row">
+              <div class="vm-axis-head">
+                <span class="vm-axis-name">口調</span>
+                <span class="vm-axis-val" id="vmStyleToneVal">0</span>
+              </div>
+              <div class="vm-axis-control">
+                <span class="vm-pole vm-pole-left">穏やか・優しめ</span>
+                <input type="range" class="vm-slider" id="vmStyleToneSlider" min="-100" max="100" step="10" value="0" disabled />
+                <span class="vm-pole vm-pole-right">はきはき明瞭</span>
+              </div>
+            </div>
+          </div>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <label class="field-label" for="vmStyleCaptionInput" style="margin:0;">Style Caption（試聴・ライブラリに反映）</label>
+            <button type="button" class="btn btn-ghost btn-xs" id="btnVmClearStyle" disabled>演技クリア</button>
+          </div>
+          <textarea id="vmStyleCaptionInput" rows="2" disabled placeholder="例: 落ち着いた丁寧な話し方。一定のペースで、明瞭に語る。"></textarea>
+          <span class="hint" id="vmStyleDraftNote"></span>
+        </div>
+
+        <div class="vm-infer-opts">
+          <div class="vm-dur-wrap">
+            <label class="field-label" for="vmDurationScale">話速倍率 (duration_scale: <span id="vmDurationScaleVal">1.05</span>)</label>
+            <input type="range" id="vmDurationScale" min="0.80" max="1.30" step="0.01" value="1.05" />
+          </div>
+          <label class="checkbox-label" title="v5-Sref 専用：推論前半の speaker アテンション補正＋外れシード早期再抽選">
+            <input type="checkbox" id="vmVoiceStable" />
+            <span>声質安定モード</span>
+          </label>
+        </div>
+
+        <details class="advanced-box">
+          <summary>詳細パラメータ（Steps / CFG / 生成シード）</summary>
+          <div class="advanced-grid">
+            <div>
+              <label class="field-label" for="vmParamSeed">生成シード（空欄=ランダム）</label>
+              <input type="number" id="vmParamSeed" placeholder="ランダム" />
+            </div>
+            <div>
+              <label class="field-label" for="vmParamSteps">Steps（標準: 40）</label>
+              <input type="number" id="vmParamSteps" value="40" min="4" max="100" />
+            </div>
+            <div>
+              <label class="field-label" for="vmParamCfgText">CFG Text</label>
+              <input type="number" id="vmParamCfgText" value="3.0" min="0" max="15" step="0.5" />
+            </div>
+            <div>
+              <label class="field-label" for="vmParamCfgSpeaker">CFG Speaker</label>
+              <input type="number" id="vmParamCfgSpeaker" value="5.0" min="0" max="15" step="0.5" />
+            </div>
+            <div>
+              <label class="field-label" for="vmParamCfgStyle">CFG Style</label>
+              <input type="number" id="vmParamCfgStyle" value="5.0" min="0" max="15" step="0.5" />
+            </div>
+            <div>
+              <label class="field-label" for="vmParamCfgTag">CFG Tag</label>
+              <input type="number" id="vmParamCfgTag" value="5.0" min="0" max="15" step="0.5" />
+            </div>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <!-- 右ペイン：試聴・比較・3アクション出力 -->
+    <section class="pane">
+      <!-- 4. 1行試聴セリフ＆聴き比べ -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3>4. 1行試聴セリフ＆聴き比べ</h3>
+            <p class="hint">メイク後の声と、スライダー 0 の元ベース声をそのまま聴き比べできます。</p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-xs" id="btnVmCopyText" title="試聴セリフをクリップボードにコピー">📋 コピー</button>
+        </div>
+
+        <div class="preset-text-row" id="vmTextPresets">
+          <button type="button" class="btn btn-ghost btn-xs vm-preset-text-btn" data-text="こんにちは、今日の天気はいかがですか？">短文テスト（約3秒）</button>
+          <button type="button" class="btn btn-ghost btn-xs vm-preset-text-btn" data-text="本日はお越しいただき、誠にありがとうございます。季節の変わり目ですので、どうぞ体調にはお気をつけてお過ごしください。">丁寧（約7秒）</button>
+          <button type="button" class="btn btn-ghost btn-xs vm-preset-text-btn" data-text="静かな朝の光が窓から差し込み、街はゆっくりと目を覚まし始めます。">ナレーション（約5秒）</button>
+          <button type="button" class="btn btn-ghost btn-xs vm-preset-text-btn" data-text="えっ、本当に？そんな話、今まで一度も聞いたことないよ！">感情・抑揚確認（約4秒）</button>
+        </div>
+
+        <div id="vmInlineTagRow" class="tag-helper-row">
+          <span class="label-inline">v5 タグ挿入:</span>
+          <button type="button" class="chip chip-tag" data-insert="[calm, matter-of-fact]">[calm, matter-of-fact]</button>
+          <button type="button" class="chip chip-tag" data-insert="[gentle, reassuring]">[gentle, reassuring]</button>
+          <button type="button" class="chip chip-tag" data-insert="[cheerful, animated]">[cheerful, animated]</button>
+          <button type="button" class="chip chip-tag" data-insert="[pause]">[pause]</button>
+          <button type="button" class="chip chip-tag" data-wrap="<whisper>|</whisper>">&lt;whisper&gt;...&lt;/whisper&gt;</button>
+        </div>
+
+        <textarea id="vmTextInput" rows="3">こんにちは。今日は少し涼しくなってきましたね。もしお時間があれば、少しだけお話ししませんか？</textarea>
+
+        <div class="generate-bar vm-generate-bar">
+          <button type="button" class="btn btn-primary btn-lg" id="btnVmGenerate">▶ v5-sref で試聴生成</button>
+          <button type="button" class="btn btn-secondary btn-lg" id="btnVmGenerateBase" title="現在のスライダー位置を崩さず、元のベース声のみを一時生成して聴き比べます">▶ ベース声で比較試聴</button>
+          <span id="vmGenerateSpinner" class="spinner-text hidden">推論中...</span>
+        </div>
+
+        <div class="vm-ab-players">
+          <div class="vm-player-box hidden" id="vmAdjustedResultBox">
+            <div class="vm-player-head">
+              <strong>🎛 メイク後の声</strong>
+              <a id="vmAdjustedDownloadLink" class="btn btn-ghost btn-xs" download>⬇ WAV</a>
+            </div>
+            <p class="hint" id="vmAdjustedMeta"></p>
+            <audio id="vmAdjustedAudio" controls class="audio-player"></audio>
+          </div>
+
+          <div class="vm-player-box vm-player-base hidden" id="vmBaseResultBox">
+            <div class="vm-player-head">
+              <strong>🎧 比較用ベース声（スライダー 0）</strong>
+              <button type="button" class="btn btn-ghost btn-xs" id="btnVmHideBaseResult">✕</button>
+            </div>
+            <p class="hint" id="vmBaseMeta"></p>
+            <audio id="vmBaseAudio" controls class="audio-player"></audio>
+          </div>
+        </div>
+
+        <details class="advanced-box" id="vmHistoryDetails" open>
+          <summary>試聴ミニ履歴（直近最大 8 件・1クリックで状態復元）</summary>
+          <div id="vmHistoryList" class="vm-history-list">
+            <p class="hint">試聴するとここに履歴が残ります。</p>
+          </div>
+        </details>
+      </div>
+
+      <!-- 5. 合成 sref: ＆ 3アクション出力 -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3>5. 合成結果 ＆ 出力アクション</h3>
+            <p class="hint">① <code>sref:</code> コピー ② <code>.speaker.safetensors</code> 変換（CPU / VRAM 0 MB） ③ 声ライブラリ登録</p>
+          </div>
+        </div>
+
+        <!-- アクション① sref: コピー -->
+        <div class="vm-action-block">
+          <label class="field-label" for="vmSrefOutput">① 生成された sref: 指定文字列</label>
+          <div class="input-with-btn">
+            <input type="text" id="vmSrefOutput" readonly class="vm-sref-output" />
+            <button type="button" class="btn btn-secondary btn-sm" id="btnVmCopySref">📋 sref: をコピー</button>
+          </div>
+          <p class="hint" id="vmSrefSummaryHint"></p>
+        </div>
+
+        <!-- アクション② .speaker.safetensors 保存 / スタジオ参照セット -->
+        <div class="vm-action-block">
+          <label class="field-label" for="vmExportFilename">② .speaker.safetensors 変換（<code>p2_gmm_compat</code> / CPU のみ・VRAM 0 MB）</label>
+          <input type="text" id="vmExportFilename" placeholder="ファイル名（空欄なら自動命名 / 例: heroine_cool）" />
+          <div class="vm-export-btns">
+            <button type="button" class="btn btn-secondary btn-sm" id="btnVmExportSafetensors">💾 .speaker.safetensors 保存 (DL)</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btnVmSetAsStudioRef">📌 スタジオの参照にセット</button>
+          </div>
+          <div id="vmExportStatus" class="hint"></div>
+        </div>
+
+        <!-- アクション③ 声ライブラリへ登録 -->
+        <form id="vmSaveLibraryForm" class="save-form vm-action-block">
+          <label class="field-label" style="margin-bottom:2px;">③ 声ライブラリへ登録（<code>voice_make_state</code> も同時保存）</label>
+          <div class="save-grid">
+            <div>
+              <label class="field-label" for="vmSaveName">声の名前（日本語OK）</label>
+              <input type="text" id="vmSaveName" required placeholder="例: クール系ヒロイン調整版" />
+            </div>
+            <div>
+              <label class="field-label" for="vmSaveGender">性別タグ</label>
+              <select id="vmSaveGender">
+                <option value="female">女性 (library/female/)</option>
+                <option value="male">男性 (library/male/)</option>
+                <option value="other">その他 (library/other/)</option>
+              </select>
+            </div>
+            <div class="fav-check">
+              <label class="checkbox-label">
+                <input type="checkbox" id="vmSaveFavorite" />
+                <span>★ お気に入り</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="vm-save-format-group">
+            <label class="radio-pill">
+              <input type="radio" name="vmLibrarySaveFormat" value="sref" checked />
+              <span><code>sref:</code> 式として登録（軽量・v5-Sref / PyTorch 用）</span>
+            </label>
+            <label class="radio-pill">
+              <input type="radio" name="vmLibrarySaveFormat" value="speaker_embed" />
+              <span><code>.speaker.safetensors</code> として登録（全 v5 エンジン直結）</span>
+            </label>
+          </div>
+
+          <div>
+            <label class="field-label" for="vmSaveMemo">メモ</label>
+            <input type="text" id="vmSaveMemo" placeholder="声の特徴・調整意図など" />
+          </div>
+
+          <p class="hint">※ 未試聴またはスライダー変更後は自動的に 1 回試聴生成してから保存します。演技指定が OFF または空欄のときは <code>style_caption</code> を保存しません。</p>
+
+          <div class="save-actions">
+            <button type="submit" class="btn btn-success" id="btnVmSaveLibrary">📚 声ライブラリに登録</button>
+            <span id="vmSaveFeedback" class="hint"></span>
+          </div>
+        </form>
+      </div>
     </section>
   </main>
 
@@ -1276,5 +1692,6 @@
 
   <script src="/app.js"></script>
   <script src="/batch.js"></script>
+  <script src="/voice_make.js"></script>
 </body>
 </html>

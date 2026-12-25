@@ -307,17 +307,23 @@
   }
 
   function switchMainTab(tab) {
-    batchState.activeMainTab = tab === "batch" ? "batch" : "studio";
-    const isBatch = batchState.activeMainTab === "batch";
+    const nextTab = tab === "batch" ? "batch" : tab === "voice_make" ? "voice_make" : "studio";
+    batchState.activeMainTab = nextTab;
+    const isStudio = nextTab === "studio";
+    const isVoiceMake = nextTab === "voice_make";
+    const isBatch = nextTab === "batch";
     document.querySelectorAll("#mainModeTabs .main-tab-btn").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.mainTab === batchState.activeMainTab);
+      btn.classList.toggle("active", btn.dataset.mainTab === nextTab);
     });
-    $("studioWorkspace").classList.toggle("hidden", isBatch);
-    $("genderTabs").classList.toggle("hidden", isBatch);
-    $("engineSwitch").classList.toggle("hidden", isBatch);
+    $("studioWorkspace").classList.toggle("hidden", !isStudio);
+    $("voiceMakeWorkspace")?.classList.toggle("hidden", !isVoiceMake);
+    $("genderTabs").classList.toggle("hidden", !isStudio);
+    $("engineSwitch").classList.toggle("hidden", !isStudio);
     $("batchWorkspace").classList.toggle("hidden", !isBatch);
 
-    if (isBatch) {
+    if (isVoiceMake) {
+      window.KoeSeedVoiceMake?.onTabActivated?.();
+    } else if (isBatch) {
       loadCapabilities();
       if (shared().getLibraryItems().length === 0) {
         shared().loadAllLibrary().then(() => renderCharacters());
@@ -327,6 +333,8 @@
       ensureJobEventsConnected();
     }
   }
+
+  window.KoeSeedSwitchMainTab = switchMainTab;
 
   function resolveSrefSplitMode(srefSettings) {
     const mode = srefSettings?.split_mode;
@@ -1045,6 +1053,7 @@
 
         <div class="batch-audition-row">
           <select class="batch-audition-select">${sampleOpts}</select>
+          <button type="button" class="btn btn-ghost btn-xs char-btn-copy-line" title="選択中の1行試聴セリフをクリップボードにコピー">📋 コピー</button>
           <button type="button" class="btn btn-secondary btn-xs char-btn-gacha" ${!isSref || isBusy ? "disabled" : ""} title="${isSref ? "設定された性別の帯域＆声被り防止で新しいSrefを引く" : "Srefエンジン（v4.1-Sref / v5-Sref）専用です"}">🎲 性別ガチャ</button>
           <button type="button" class="btn btn-secondary btn-xs char-btn-contrast-gacha" ${!isSref || isBusy ? "disabled" : ""} title="${isSref ? "同性バンド内の引き算ブレンドで個性的な声を生成" : "Srefエンジン（v4.1-Sref / v5-Sref）専用です"}">⚡ 個性派ガチャ</button>
           <button type="button" class="btn btn-ghost btn-xs char-btn-undo" ${undoCount === 0 || isBusy ? "disabled" : ""} title="再推論なしで直前の声へ戻す（残り ${undoCount} 件）">↩ 戻る</button>
@@ -1219,6 +1228,17 @@
         const idx = parseInt(e.target.value || "0", 10);
         batchState.selectedSampleIdx[cid] = Number.isFinite(idx) ? idx : 0;
       });
+
+      const copyLineBtn = card.querySelector(".char-btn-copy-line");
+      if (copyLineBtn) {
+        copyLineBtn.addEventListener("click", () => {
+          const selEl = card.querySelector(".batch-audition-select");
+          const selIdx = selEl ? parseInt(selEl.value || "0", 10) : (batchState.selectedSampleIdx[cid] || 0);
+          const chosen = samples[selIdx];
+          const text = chosen?.text || `こんにちは、${ch.display_name}のテスト音声です。`;
+          shared().copyTextWithFeedback(text, copyLineBtn);
+        });
+      }
 
       card.querySelector(".char-btn-gacha").addEventListener("click", async () => {
         await runGenderGacha(ch, cast, card, "standard");

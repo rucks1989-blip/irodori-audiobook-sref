@@ -1898,3 +1898,385 @@ textarea:focus {
   flex-wrap: wrap;
 }
 
+/* Copy Feedback & Voice Make Tab */
+.btn.is-copied {
+  background: #ecfdf5;
+  border-color: #6ee7b7;
+  color: #065f46;
+}
+
+.tag-vm {
+  background: #f5f3ff;
+  color: #5b21b6;
+  border-color: #c4b5fd;
+}
+
+.voicemake-workspace {
+  display: grid;
+  grid-template-columns: minmax(480px, 1.15fr) minmax(420px, 0.95fr);
+  gap: 16px;
+  padding: 16px 18px 36px;
+  max-width: 1680px;
+  margin: 0 auto;
+}
+
+.vm-span-all {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 1080px) {
+  .voicemake-workspace {
+    grid-template-columns: 1fr;
+  }
+}
+
+.vm-base-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: end;
+}
+
+.vm-base-seed-wrap {
+  flex: 1;
+  min-width: 240px;
+}
+
+.vm-band-roll-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.vm-import-box {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+
+.vm-card-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.vm-axes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vm-axis-row {
+  padding: 8px 10px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.vm-axis-temp {
+  background: #f8fbff;
+  border-color: #bfdbfe;
+}
+
+.vm-axis-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.vm-axis-name {
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.vm-axis-val {
+  margin-left: auto;
+  font-family: Consolas, monospace;
+  font-size: 0.82rem;
+  font-weight: 700;
+  min-width: 42px;
+  text-align: right;
+  color: var(--primary);
+}
+
+.vm-axis-reset {
+  padding: 1px 6px;
+  font-size: 0.72rem;
+  line-height: 1.3;
+}
+
+.vm-axis-control {
+  display: grid;
+  grid-template-columns: 92px 1fr 92px;
+  align-items: center;
+  gap: 8px;
+}
+
+.vm-pole {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.vm-pole-left {
+  text-align: left;
+}
+
+.vm-pole-right {
+  text-align: right;
+}
+
+.vm-slider {
+  width: 100%;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+
+.vm-norm-ok {
+  background: #ecfdf5;
+  color: #065f46;
+  border-color: #a7f3d0;
+}
+
+.vm-norm-strong {
+  background: var(--warn-soft);
+  color: #92400e;
+  border-color: var(--warn-border);
+}
+
+.vm-norm-high {
+  background: var(--danger-soft);
+  color: #991b1b;
+  border-color: #fecaca;
+}
+
+.vm-anchor-config-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.vm-anchor-row {
+  display: grid;
+  grid-template-columns: 112px 1fr 1fr 82px;
+  gap: 8px;
+  align-items: center;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: #ffffff;
+}
+
+@media (max-width: 720px) {
+  .vm-anchor-row {
+    grid-template-columns: 1fr;
+  }
+}
+
+.vm-anchor-label {
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.vm-anchor-field {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.vm-anchor-field input[type="number"] {
+  width: 96px;
+  padding: 4px 6px;
+  font-size: 0.78rem;
+}
+
+.vm-anchor-field select {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 6px;
+  font-size: 0.75rem;
+}
+
+.vm-anchor-gain-wrap {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.vm-anchor-gain-wrap input[type="number"] {
+  width: 58px;
+  padding: 4px 6px;
+  font-size: 0.78rem;
+}
+
+.vm-style-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #ffffff;
+  transition: opacity 0.15s ease;
+}
+
+.vm-style-controls.is-disabled {
+  opacity: 0.55;
+  background: var(--surface-alt);
+}
+
+.vm-style-on {
+  background: var(--primary-soft);
+  color: var(--primary);
+  border-color: #93c5fd;
+}
+
+.vm-infer-opts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.vm-dur-wrap {
+  flex: 1;
+  min-width: 220px;
+}
+
+.vm-generate-bar {
+  flex-wrap: wrap;
+}
+
+.vm-ab-players {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vm-player-box {
+  border: 1px solid #bfdbfe;
+  background: #f8fbff;
+  border-radius: 9px;
+  padding: 9px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.vm-player-base {
+  border-color: var(--border-strong);
+  background: var(--surface-alt);
+}
+
+.vm-player-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.86rem;
+}
+
+.vm-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.vm-history-item {
+  border: 1px solid var(--border);
+  background: #ffffff;
+  border-radius: 7px;
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.vm-history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.vm-history-sref {
+  font-family: Consolas, monospace;
+  font-size: 0.75rem;
+  word-break: break-all;
+}
+
+.vm-history-audio {
+  height: 32px;
+}
+
+.vm-action-block {
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vm-action-block:first-of-type {
+  padding-top: 0;
+  border-top: none;
+}
+
+.vm-sref-output {
+  font-family: Consolas, monospace;
+  font-size: 0.82rem;
+  background: var(--surface-alt);
+}
+
+.vm-export-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.vm-save-format-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* Narrow-viewport button wrapping & sticky header scroll margin */
+.input-with-btn input,
+.input-with-btn select {
+  min-width: 0;
+  flex: 1;
+}
+
+.input-with-btn .btn,
+.library-toolbar .btn,
+.card-header .btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+#refLoadedCard,
+#refFileVoicePanel,
+#srefVoicePanel,
+#resultCard {
+  scroll-margin-top: 200px;
+}
+
