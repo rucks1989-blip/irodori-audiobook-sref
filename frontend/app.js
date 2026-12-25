@@ -155,51 +155,144 @@
     return Math.floor(Math.random() * 1000000) + 1;
   }
 
+  function fallbackTextareaCopy(raw) {
+    let ta = null;
+    const prevActive = document.activeElement;
+    try {
+      ta = document.createElement("textarea");
+      ta.value = raw;
+      ta.setAttribute("aria-hidden", "true");
+      ta.tabIndex = -1;
+      ta.style.position = "fixed";
+      ta.style.top = "0";
+      ta.style.left = "0";
+      ta.style.width = "2px";
+      ta.style.height = "2px";
+      ta.style.padding = "0";
+      ta.style.border = "0";
+      ta.style.opacity = "0";
+      ta.style.pointerEvents = "none";
+      ta.style.fontSize = "16px";
+      document.body.appendChild(ta);
+      ta.focus({ preventScroll: true });
+      ta.select();
+      if (typeof ta.setSelectionRange === "function") {
+        ta.setSelectionRange(0, raw.length);
+      }
+      return document.execCommand("copy") === true;
+    } catch {
+      return false;
+    } finally {
+      if (ta && ta.parentNode) {
+        ta.parentNode.removeChild(ta);
+      }
+      try {
+        window.getSelection?.()?.removeAllRanges?.();
+      } catch {
+        // ignore
+      }
+      try {
+        if (prevActive && typeof prevActive.focus === "function" && prevActive !== document.body) {
+          prevActive.focus({ preventScroll: true });
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function selectElementText(el) {
+    if (!el) return;
+    try {
+      if (typeof el.select === "function") {
+        el.focus?.({ preventScroll: true });
+        el.select();
+        return;
+      }
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const sel = window.getSelection?.();
+      if (sel) {
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      el.focus?.({ preventScroll: true });
+    } catch {
+      // ignore
+    }
+  }
+
   async function copyTextWithFeedback(text, btnEl, opts = {}) {
     const raw = String(text ?? "");
     if (!raw) return false;
     let copied = false;
-    try {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-        await navigator.clipboard.writeText(raw);
-        copied = true;
-      }
-    } catch {
-      copied = false;
-    }
-    if (!copied) {
+    const canUseAsyncClipboard =
+      Boolean(window.isSecureContext) &&
+      Boolean(navigator.clipboard) &&
+      typeof navigator.clipboard.writeText === "function";
+
+    if (!canUseAsyncClipboard) {
+      // Run fallback synchronously before any await to preserve user-gesture activation in Firefox.
+      copied = fallbackTextareaCopy(raw);
+    } else {
+      let writePromise;
       try {
-        const ta = document.createElement("textarea");
-        ta.value = raw;
-        ta.setAttribute("readonly", "");
-        ta.style.position = "fixed";
-        ta.style.opacity = "0";
-        ta.style.left = "-9999px";
-        document.body.appendChild(ta);
-        ta.select();
-        copied = document.execCommand("copy");
-        ta.remove();
-        window.getSelection?.()?.removeAllRanges?.();
+        writePromise = navigator.clipboard.writeText(raw);
+      } catch {
+        writePromise = Promise.reject(new Error("clipboard.writeText threw"));
+      }
+      let timeoutId = null;
+      try {
+        const timeoutPromise = new Promise((_, reject) => {
+          timeoutId = setTimeout(() => reject(new Error("clipboard timeout")), 500);
+        });
+        await Promise.race([writePromise, timeoutPromise]);
+        copied = true;
       } catch {
         copied = false;
+      } finally {
+        if (timeoutId !== null) clearTimeout(timeoutId);
+      }
+      if (!copied) {
+        copied = fallbackTextareaCopy(raw);
       }
     }
-    if (copied && btnEl) {
+
+    if (btnEl) {
       if (!btnEl.dataset.origLabel) {
         btnEl.dataset.origLabel = btnEl.textContent;
       }
       if (btnEl._copyTimer) {
         clearTimeout(btnEl._copyTimer);
       }
-      btnEl.classList.add("is-copied");
-      btnEl.textContent = opts.copiedLabel || "✓ コピー済";
-      btnEl._copyTimer = setTimeout(() => {
-        btnEl.textContent = btnEl.dataset.origLabel || "📋 コピー";
+      if (copied) {
+        btnEl.classList.remove("is-copy-error");
+        btnEl.classList.add("is-copied");
+        btnEl.textContent = opts.copiedLabel || "✓ コピー済";
+        btnEl._copyTimer = setTimeout(() => {
+          btnEl.textContent = btnEl.dataset.origLabel || "📋 コピー";
+          btnEl.classList.remove("is-copied");
+          btnEl._copyTimer = null;
+        }, 1500);
+      } else {
         btnEl.classList.remove("is-copied");
-        btnEl._copyTimer = null;
-      }, 1500);
-    } else if (!copied) {
-      prompt("テキストをコピーしてください:", raw);
+        btnEl.classList.add("is-copy-error");
+        btnEl.textContent = opts.errorLabel || "⚠ コピー失敗";
+        btnEl._copyTimer = setTimeout(() => {
+          btnEl.textContent = btnEl.dataset.origLabel || "📋 コピー";
+          btnEl.classList.remove("is-copy-error");
+          btnEl._copyTimer = null;
+        }, 2500);
+      }
+    }
+
+    if (!copied) {
+      if (opts.fallbackSelectEl) {
+        selectElementText(opts.fallbackSelectEl);
+      }
+      if (typeof opts.onError === "function") {
+        opts.onError("クリップボードへのコピーに失敗しました。枠内を選択して Ctrl+C でコピーしてください。");
+      }
     }
     return copied;
   }
@@ -1576,17 +1669,13 @@
         blendBtn.addEventListener("click", () => addSeedsToBlend(srefEntries, item.engine));
       }
 
-      card.querySelector(".btn-copy-path").addEventListener("click", async () => {
-        try {
-          await navigator.clipboard.writeText(item.wav_path);
-          blendBtn && (blendBtn.blur());
-          card.querySelector(".btn-copy-path").textContent = "コピー済み ✓";
-          setTimeout(() => {
-            card.querySelector(".btn-copy-path").textContent = "WAVパスコピー";
-          }, 1500);
-        } catch {
-          prompt("WAVファイルパス:", item.wav_path);
-        }
+      const copyPathBtn = card.querySelector(".btn-copy-path");
+      copyPathBtn.addEventListener("click", () => {
+        if (blendBtn) blendBtn.blur();
+        copyTextWithFeedback(item.wav_path, copyPathBtn, {
+          copiedLabel: "コピー済み ✓",
+          onError: (msg) => showError(msg),
+        });
       });
 
       card.querySelector(".btn-edit").addEventListener("click", () => {

@@ -174,6 +174,7 @@ body {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  min-width: 0;
 }
 
 .pane-header {
@@ -207,6 +208,8 @@ body {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .card-header {
@@ -214,6 +217,10 @@ body {
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
+}
+
+.card-header > div {
+  min-width: 0;
 }
 
 .card-header h3 {
@@ -1905,6 +1912,12 @@ textarea:focus {
   color: #065f46;
 }
 
+.btn.is-copy-error {
+  background: var(--danger-soft);
+  border-color: #fca5a5;
+  color: #991b1b;
+}
+
 .tag-vm {
   background: #f5f3ff;
   color: #5b21b6;
@@ -1913,7 +1926,7 @@ textarea:focus {
 
 .voicemake-workspace {
   display: grid;
-  grid-template-columns: minmax(480px, 1.15fr) minmax(420px, 0.95fr);
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.95fr);
   gap: 16px;
   padding: 16px 18px 36px;
   max-width: 1680px;
@@ -1930,16 +1943,126 @@ textarea:focus {
   }
 }
 
+.vm-mode-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  min-width: 0;
+}
+
+.vm-mode-switch {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 4px;
+}
+
+.vm-mode-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-weight: 700;
+  font-size: 0.88rem;
+  padding: 8px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vm-mode-btn:hover {
+  color: var(--text);
+  background: #e9eef5;
+}
+
+.vm-mode-btn.active {
+  background: #0f172a;
+  color: #ffffff;
+}
+
+.vm-mode-desc {
+  margin: 0;
+}
+
+.vm-spice-section,
+.vm-refine-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.vm-axis-spice {
+  background: #f5f3ff;
+  border-color: #ddd6fe;
+}
+
+.vm-spice-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.vm-spice-presets {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.vm-spice-seed-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: end;
+  min-width: 0;
+}
+
+.vm-preset-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  background: #f8fbff;
+  border: 1px solid #dbeafe;
+  border-radius: 8px;
+  min-width: 0;
+}
+
+.vm-preset-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.vm-char-preset-btn.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #ffffff;
+  font-weight: 700;
+}
+
 .vm-base-row {
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
   align-items: end;
+  min-width: 0;
 }
 
 .vm-base-seed-wrap {
   flex: 1;
-  min-width: 240px;
+  min-width: 0;
 }
 
 .vm-band-roll-row {
@@ -1951,18 +2074,31 @@ textarea:focus {
 
 .vm-import-box {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   padding-top: 8px;
   border-top: 1px dashed var(--border);
+  min-width: 0;
+}
+
+.vm-import-row {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .vm-card-header-actions {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 8px;
   justify-content: flex-end;
+  flex-shrink: 0;
+}
+
+@media (max-width: 720px) {
+  .vm-card-header-actions {
+    flex-wrap: wrap;
+  }
 }
 
 .vm-axes-list {
@@ -2166,6 +2302,8 @@ textarea:focus {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .vm-player-box {
@@ -2176,6 +2314,8 @@ textarea:focus {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .vm-player-base {
@@ -2189,6 +2329,13 @@ textarea:focus {
   justify-content: space-between;
   gap: 8px;
   font-size: 0.86rem;
+  min-width: 0;
+}
+
+#vmAdjustedMeta,
+#vmBaseMeta {
+  overflow-wrap: anywhere;
+  word-break: break-all;
 }
 
 .vm-history-list {
@@ -2198,6 +2345,7 @@ textarea:focus {
   margin-top: 8px;
   max-height: 280px;
   overflow-y: auto;
+  min-width: 0;
 }
 
 .vm-history-item {
@@ -2208,6 +2356,8 @@ textarea:focus {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .vm-history-head {
@@ -2216,12 +2366,23 @@ textarea:focus {
   justify-content: space-between;
   gap: 6px;
   flex-wrap: wrap;
+  min-width: 0;
+}
+
+.vm-history-head > div {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .vm-history-sref {
+  display: block;
+  max-width: 100%;
   font-family: Consolas, monospace;
   font-size: 0.75rem;
   word-break: break-all;
+  overflow-wrap: anywhere;
+  max-height: 3.1em;
+  overflow-y: auto;
 }
 
 .vm-history-audio {
@@ -2234,6 +2395,8 @@ textarea:focus {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .vm-action-block:first-of-type {
@@ -2241,10 +2404,48 @@ textarea:focus {
   border-top: none;
 }
 
+.vm-sref-action-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.vm-sref-action-head .field-label {
+  margin-bottom: 0;
+}
+
+.vm-sref-box {
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  overflow: hidden;
+}
+
 .vm-sref-output {
-  font-family: Consolas, monospace;
-  font-size: 0.82rem;
+  margin: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
   background: var(--surface-alt);
+  font-family: Consolas, monospace;
+  font-size: 0.8rem;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  width: 100%;
+  max-width: 100%;
+  display: block;
+  user-select: all;
+  cursor: text;
+}
+
+.vm-sref-output:focus {
+  outline: 2px solid #93c5fd;
+  border-color: var(--primary);
 }
 
 .vm-export-btns {
@@ -2260,6 +2461,11 @@ textarea:focus {
 }
 
 /* Narrow-viewport button wrapping & sticky header scroll margin */
+.input-with-btn {
+  min-width: 0;
+  max-width: 100%;
+}
+
 .input-with-btn input,
 .input-with-btn select {
   min-width: 0;

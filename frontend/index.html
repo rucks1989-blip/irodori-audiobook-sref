@@ -510,50 +510,95 @@
         <span class="badge">v5-Sref 専用 (speech.cpp / P2_gmm 64D)</span>
       </div>
 
-      <!-- 1. ベース声設定 -->
+      <!-- モード切替バー（既定: ✨ 0→1 ゼロから声メイク） -->
+      <div class="vm-mode-bar">
+        <div class="vm-mode-switch" id="vmModeSwitch" role="tablist" aria-label="声メイク方式切替">
+          <button type="button" class="vm-mode-btn active" id="btnVmModeFromZero" data-vm-mode="from_zero" role="tab" aria-selected="true">✨ 0→1 ゼロから声メイク</button>
+          <button type="button" class="vm-mode-btn" id="btnVmModeRefine" data-vm-mode="refine" role="tab" aria-selected="false">🔧 既存声の微調整</button>
+        </div>
+        <p class="hint vm-mode-desc" id="vmModeDesc">ベース声に縛られず、6軸スライダーの配分だけでゼロから声を作ります（任意で個体差スパイスを薄く配合可）。</p>
+      </div>
+
+      <!-- 1. 個体差スパイス（0→1） / ベース声設定（微調整）＆ ライブラリ復元 -->
       <div class="card">
         <div class="card-header">
           <div>
-            <h3>1. ベース声（土台 sref）</h3>
-            <p class="hint">土台のシードを数値指定または F0 バンド別ランダム抽選で選べます。</p>
+            <h3 id="vmCard1Title">1. 個体差スパイス ＆ ライブラリ復元</h3>
+            <p class="hint" id="vmCard1Hint">ゼロから合成時はランダムベース声を使いません。同じ設定で別個体の声を引きたいときだけ個体差スパイスを薄く混ぜられます。</p>
           </div>
-          <span class="pill-tag" id="vmBaseBandBadge">ベース: 計算中...</span>
+          <div class="vm-card-header-actions">
+            <span class="pill-tag" id="vmBaseBandBadge">0→1 合成（スパイス 0%）</span>
+            <button type="button" class="btn btn-ghost btn-xs" id="btnVmBaseUndo" disabled title="直前の設定へ戻す">↩ 戻す</button>
+          </div>
         </div>
 
-        <div class="vm-base-row">
-          <div class="vm-base-seed-wrap">
-            <label class="field-label" for="vmBaseSeedInput">ベースシード（整数）</label>
-            <div class="input-with-btn">
-              <input type="number" id="vmBaseSeedInput" value="12345" min="0" step="1" />
-              <button type="button" class="btn btn-ghost btn-sm" id="btnVmBaseUndo" disabled title="直前のベース・スライダー状態へ戻す">↩ 戻す</button>
+        <!-- 0→1 モード専用：個体差（ランダムスパイス） -->
+        <div id="vmFromZeroSpiceSection" class="vm-spice-section">
+          <div class="vm-axis-row vm-axis-spice">
+            <div class="vm-spice-head">
+              <span class="vm-axis-name">個体差スパイス配合率（0%〜40% / 既定 0%）</span>
+              <div class="vm-spice-presets">
+                <button type="button" class="btn btn-ghost btn-xs vm-spice-preset-btn" data-spice-pct="0">0%</button>
+                <button type="button" class="btn btn-ghost btn-xs vm-spice-preset-btn" data-spice-pct="15">15%</button>
+                <button type="button" class="btn btn-ghost btn-xs vm-spice-preset-btn" data-spice-pct="30">30%</button>
+              </div>
+              <span class="vm-axis-val" id="vmSpiceRatioVal">0%</span>
+            </div>
+            <div class="vm-axis-control">
+              <span class="vm-pole vm-pole-left">0%（純粋）</span>
+              <input type="range" class="vm-slider" id="vmSpiceRatioSlider" min="0" max="40" step="1" value="0" />
+              <span class="vm-pole vm-pole-right">40%（個体差強）</span>
+            </div>
+          </div>
+
+          <div class="vm-spice-seed-row">
+            <div class="vm-base-seed-wrap">
+              <label class="field-label" for="vmSpiceSeedInput">個体差スパイスシード</label>
+              <div class="input-with-btn">
+                <input type="number" id="vmSpiceSeedInput" value="12345" min="0" step="1" />
+                <button type="button" class="btn btn-secondary btn-sm" id="btnVmRollSpice" title="ランダムな個体差シードを抽選（配合率0%時は自動で15%に設定）">🎲 別個体シード</button>
+              </div>
             </div>
           </div>
         </div>
 
-        <div class="vm-band-roll-row">
-          <span class="label-inline">帯域指定ランダム:</span>
-          <button type="button" class="btn btn-secondary btn-xs" id="btnVmRollBand0" title="男性・低音寄り（目安 ~167Hz）">🎲 男性低音 Band0</button>
-          <button type="button" class="btn btn-secondary btn-xs" id="btnVmRollBand1" title="中性・やや低め（目安 ~242Hz）">🎲 中性・低め Band1</button>
-          <button type="button" class="btn btn-secondary btn-xs" id="btnVmRollBand2" title="女性・少年寄り（目安 ~246Hz）">🎲 女性・少年 Band2</button>
-          <button type="button" class="btn btn-secondary btn-xs" id="btnVmRollBand3" title="高音少女寄り（目安 ~337Hz）">🎲 高音少女 Band3</button>
-          <button type="button" class="btn btn-ghost btn-xs" id="btnVmRollBandAll" title="全帯域からランダム抽選">🎲 全帯域</button>
-        </div>
-
-        <div class="vm-import-box">
-          <div class="vm-import-row">
-            <label class="field-label" for="vmLibrarySelect">声ライブラリから読込（声メイク保存項目はスライダー位置ごと復元）</label>
-            <div class="input-with-btn">
-              <select id="vmLibrarySelect">
-                <option value="">-- v5-Sref 項目を選択 --</option>
-              </select>
-              <button type="button" class="btn btn-secondary btn-sm" id="btnVmLoadLibrary">読込</button>
+        <!-- 微調整モード専用：ベースシード & 帯域抽選 & 任意 sref: 読込 -->
+        <div id="vmRefineBaseSection" class="vm-refine-section hidden">
+          <div class="vm-base-row">
+            <div class="vm-base-seed-wrap">
+              <label class="field-label" for="vmBaseSeedInput">ベースシード（整数）</label>
+              <div class="input-with-btn">
+                <input type="number" id="vmBaseSeedInput" value="12345" min="0" step="1" />
+              </div>
             </div>
           </div>
+
+          <div class="vm-band-roll-row">
+            <span class="label-inline">帯域指定ランダム:</span>
+            <button type="button" class="btn btn-secondary btn-xs" id="btnVmRollBand0" title="男性・低音寄り（目安 ~167Hz）">🎲 男性低音 Band0</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="btnVmRollBand1" title="中性・やや低め（目安 ~242Hz）">🎲 中性・低め Band1</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="btnVmRollBand2" title="女性・少年寄り（目安 ~246Hz）">🎲 女性・少年 Band2</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="btnVmRollBand3" title="高音少女寄り（目安 ~337Hz）">🎲 高音少女 Band3</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="btnVmRollBandAll" title="全帯域からランダム抽選">🎲 全帯域</button>
+          </div>
+
           <div class="vm-import-row">
             <label class="field-label" for="vmImportSrefInput">任意の sref: 文字列からベース読込</label>
             <div class="input-with-btn">
               <input type="text" id="vmImportSrefInput" placeholder="例: sref:1684505?t=1.25" />
               <button type="button" class="btn btn-ghost btn-sm" id="btnVmImportSref">反映</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="vm-import-box">
+          <div class="vm-import-row">
+            <label class="field-label" for="vmLibrarySelect">声ライブラリから読込（声メイク保存項目はモード・スライダー位置ごと復元）</label>
+            <div class="input-with-btn">
+              <select id="vmLibrarySelect">
+                <option value="">-- v5-Sref 項目を選択 --</option>
+              </select>
+              <button type="button" class="btn btn-secondary btn-sm" id="btnVmLoadLibrary">読込</button>
             </div>
           </div>
         </div>
@@ -563,12 +608,24 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <h3>2. 声質メイク（6軸アンカー差分ブレンド）</h3>
-            <p class="hint">各軸は正負アンカーペア <code>(pos: +δ, neg: -δ)</code> で重み合計を常に 1.00 に保ったまま合成されます。</p>
+            <h3>2. 声質メイク（6軸スライダー）</h3>
+            <p class="hint" id="vmCard2Hint">性別・高さの正負極を非負重みで直接補間して土台を作り、年齢・太さ・ハスキー・明るさを L2 予算付き差分で合成します（重み合計 1.000 固定）。</p>
           </div>
           <div class="vm-card-header-actions">
             <span class="pill-tag vm-norm-ok" id="vmLatentStatusBadge">||u|| = -</span>
             <button type="button" class="btn btn-ghost btn-xs" id="btnVmResetSliders">すべて 0 にリセット</button>
+          </div>
+        </div>
+
+        <!-- 0→1 モード専用：キャラ類型プリセット -->
+        <div id="vmPresetBar" class="vm-preset-bar">
+          <span class="label-inline">キャラ類型プリセット（1クリックで自然な声ゾーン ||u||≈2.8〜3.4 へセット）:</span>
+          <div class="chips vm-preset-chips">
+            <button type="button" class="chip vm-char-preset-btn" data-vm-preset="boy">👦 少年主人公</button>
+            <button type="button" class="chip vm-char-preset-btn" data-vm-preset="heroine">✨ 元気ヒロイン</button>
+            <button type="button" class="chip vm-char-preset-btn" data-vm-preset="cool_woman">❄ クール女性</button>
+            <button type="button" class="chip vm-char-preset-btn" data-vm-preset="mature_man">🧔 渋い男性</button>
+            <button type="button" class="chip vm-char-preset-btn" data-vm-preset="calm_narrator">🎙 落ち着きナレ</button>
           </div>
         </div>
 
@@ -799,7 +856,7 @@
 
         <div class="generate-bar vm-generate-bar">
           <button type="button" class="btn btn-primary btn-lg" id="btnVmGenerate">▶ v5-sref で試聴生成</button>
-          <button type="button" class="btn btn-secondary btn-lg" id="btnVmGenerateBase" title="現在のスライダー位置を崩さず、元のベース声のみを一時生成して聴き比べます">▶ ベース声で比較試聴</button>
+          <button type="button" class="btn btn-secondary btn-lg" id="btnVmGenerateBase" title="現在のスライダー位置を崩さず、ニュートラル（全軸0）の声を一時生成して聴き比べます">▶ ニュートラル（全軸0）と比較</button>
           <span id="vmGenerateSpinner" class="spinner-text hidden">推論中...</span>
         </div>
 
@@ -815,7 +872,7 @@
 
           <div class="vm-player-box vm-player-base hidden" id="vmBaseResultBox">
             <div class="vm-player-head">
-              <strong>🎧 比較用ベース声（スライダー 0）</strong>
+              <strong id="vmBaseResultTitle">🎧 比較用ニュートラル声（全軸 0）</strong>
               <button type="button" class="btn btn-ghost btn-xs" id="btnVmHideBaseResult">✕</button>
             </div>
             <p class="hint" id="vmBaseMeta"></p>
@@ -842,10 +899,12 @@
 
         <!-- アクション① sref: コピー -->
         <div class="vm-action-block">
-          <label class="field-label" for="vmSrefOutput">① 生成された sref: 指定文字列</label>
-          <div class="input-with-btn">
-            <input type="text" id="vmSrefOutput" readonly class="vm-sref-output" />
+          <div class="vm-sref-action-head">
+            <label class="field-label" for="vmSrefOutput">① 生成された sref: 指定文字列</label>
             <button type="button" class="btn btn-secondary btn-sm" id="btnVmCopySref">📋 sref: をコピー</button>
+          </div>
+          <div class="vm-sref-box">
+            <pre id="vmSrefOutput" class="vm-sref-output" tabindex="0" title="クリックで全選択（横スクロール可）"></pre>
           </div>
           <p class="hint" id="vmSrefSummaryHint"></p>
         </div>

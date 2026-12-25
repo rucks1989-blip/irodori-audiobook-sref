@@ -213,8 +213,16 @@ def _sanitize_voice_make_state(raw: Any) -> dict[str, Any] | None:
     if dur_raw is not None and str(dur_raw).strip() != "":
         duration_scale = _clamp_float_range(dur_raw, 0.5, 2.0, 1.05)
 
+    raw_mode = str(raw.get("mode") or "").strip()
+    mode = "from_zero" if raw_mode == "from_zero" else "refine"
+    spice_seed = max(0, _clamp_int_range(raw.get("spice_seed", 0), 0, (1 << 64) - 1, 0))
+    spice_ratio = _clamp_float_range(raw.get("spice_ratio", 0.0), 0.0, 0.4, 0.0)
+
     state: dict[str, Any] = {
         "version": _clamp_int_range(raw.get("version", 1), 1, 99, 1),
+        "mode": mode,
+        "spice_seed": spice_seed,
+        "spice_ratio": spice_ratio,
         "base_seed": max(0, _clamp_int_range(raw.get("base_seed", 0), 0, (1 << 64) - 1, 0)),
         "base_temperature": _clamp_float_range(raw.get("base_temperature", 1.0), 0.2, 1.6, 1.0),
         "temperature": _clamp_float_range(raw.get("temperature", 1.0), 0.2, 1.6, 1.0),
